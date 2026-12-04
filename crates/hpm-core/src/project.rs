@@ -39,9 +39,7 @@ pub use install::SyncOptions;
 pub use run_env::PackageRunEnv;
 pub use types::{InstallOutcome, ProjectDependency};
 
-pub(crate) use install::fetch_and_install_pkg;
-#[cfg(test)]
-use install::install_one_dep;
+pub(crate) use install::{RegistrySource, install_one_dep};
 
 #[derive(Debug)]
 pub struct ProjectManager {

@@ -331,7 +331,8 @@ pub enum RegistryAction {
 /// guessing would silently write where the user's Houdini never looks.
 #[derive(Subcommand)]
 pub enum GlobalAction {
-    /// Install a package into Houdini's user preferences
+    /// Install a package, and the packages it requires, into Houdini's user
+    /// preferences
     Add {
         /// Package to install, as `creator/slug` or `creator/slug@version`
         #[arg(value_name = "PACKAGE")]
@@ -351,7 +352,8 @@ pub enum GlobalAction {
         #[arg(long, value_name = "X.Y")]
         houdini: hpm_core::houdini_prefs::HoudiniVersion,
     },
-    /// Remove a package from Houdini's user preferences
+    /// Remove a package, and the packages only it required, from Houdini's
+    /// user preferences
     Remove {
         /// Package to remove, as `creator/slug`
         #[arg(value_name = "PACKAGE")]

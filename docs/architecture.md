@@ -521,8 +521,37 @@ user `packages/` directory belongs to the user: it holds files written by
 SideFX, by other tools, and by hand. Applying the sweep there would delete
 them. So global installs are tracked in a ledger at
 `~/.hpm/global/houdini-<X.Y>.json`, and every operation is driven off it —
-`list` reads it, `remove` deletes exactly the filename it records, and
+`list` reads it, `remove` deletes exactly the filenames it records, and
 nothing ever scans the directory to decide what to delete.
+
+A global add chooses its set with the project resolver,
+`registry::closure::select_closed`, over the same registry source
+`hpm install` uses. The package asked for and the packages already added by
+name are listed; packages installed only for another are supplied, so they
+stay only while something requires them. An installed package's
+requirements are read from its store copy's `hpm.toml`
+(`registry_requirements`, so only registry dependencies are followed, as in
+a project), falling back to its registry entry when the copy cannot be
+read. The installed packages the new one could come to require may move up:
+the package asked for takes the newest version for which a set fits with
+those free to take their installed version or a newer one. Then, with it
+held at that version, the set is solved again with every installed package
+pinned at its installed version, and when that fails each movable package in
+turn is pinned back whenever the set still fits, so only the packages that
+must move do. Every package to write is fetched into the store with the
+project installer's `install_one_dep`, checked with `check_compatible` and
+given its venv before any manifest is written. The manifests, the deletions
+and the ledger are then written as one step that restores what it already
+wrote when a later write fails.
+
+Each ledger entry records whether the package was added by name
+(`GlobalEntry::explicit`) and which installed packages require it
+(`GlobalEntry::required_by`). An entry from an older ledger has neither and
+loads as added by name, and fields a newer hpm adds are ignored. `remove`
+finds the entries still reachable from the packages added by name, through
+`required_by` and the store copies' requirements. It refuses when the
+package is one of them, naming the packages that require it; otherwise it
+deletes the package and every entry no longer reachable.
 
 The ledger is also a **GC root**. The cleanup plan marks reachability
 from discovered projects, and a globally installed package belongs to no

@@ -249,8 +249,8 @@ for `hpm global`, one file per package in Houdini's preferences directory.
 Houdini's `packages/` directory is the only one hpm writes to without
 owning it. It is shared with SideFX's files, other tools, and anything you
 put there by hand. hpm therefore never scans it to decide what to delete:
-writes are confined to the `hpm-` prefixed file for the package being
-installed, and deletions to the exact file recorded in the ledger at
+writes are confined to the `hpm-` prefixed files for the packages being
+installed, and deletions to the exact files recorded in the ledger at
 `~/.hpm/global/houdini-{X.Y}.json`.
 
 A cloned project is untrusted too. Its `.hpm/config.toml` may set only

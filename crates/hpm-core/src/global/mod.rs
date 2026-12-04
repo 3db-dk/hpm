@@ -1,13 +1,22 @@
 //! Installing packages into Houdini's per-user preferences directory.
 //!
 //! A global install makes a package load in every session of one Houdini
-//! version, with no project and no launcher wiring. It reuses the whole
-//! project install path — same registries, same CAS, same venvs, same
-//! manifest emitter — and differs in exactly two ways:
+//! version, with no project and no launcher wiring. It reuses the project
+//! install path — same registries, same resolver
+//! ([`crate::registry::closure::select_closed`]), same CAS, same venvs, same
+//! manifest emitter — and differs in three ways:
 //!
-//! 1. **Where the manifest goes.** Into Houdini's user `packages/` directory
+//! 1. **Where the manifests go.** Into Houdini's user `packages/` directory
 //!    instead of `<project>/.hpm/packages/`.
-//! 2. **What may be deleted there.** The project installer owns its output
+//! 2. **What decides the set.** A project's set is the packages its
+//!    `hpm.toml` lists and everything their versions require. A Houdini
+//!    version's global set is the packages `hpm global add` was asked for
+//!    and everything their versions require, and it changes one command at
+//!    a time: an add keeps every installed version that still fits and
+//!    moves only the package named and the packages it requires ([`add`]);
+//!    a remove takes away the package named and the packages only it
+//!    needed ([`remove`]).
+//! 3. **What may be deleted there.** The project installer owns its output
 //!    directory and sweeps anything it doesn't recognise. Houdini's user
 //!    packages directory is not ours: it holds files from SideFX, other
 //!    tools, and the user. Nothing here scans that directory to decide what
@@ -16,17 +25,25 @@
 
 pub mod ledger;
 
+#[cfg(test)]
+mod deps_tests;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use hpm_package::{IoOp, PackageManifest, PackagePath, atomic_write};
+use hpm_package::{DependencySpec, IoOp, PackageManifest, PackagePath, atomic_write};
 use indexmap::IndexMap;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
+use crate::archive_fetcher::ArchiveFetcher;
 use crate::houdini_prefs::{HoudiniPrefsError, HoudiniVersion, user_packages_dir};
 use crate::project::houdini_emit::build_houdini_package;
-use crate::registry::{RegistryError, RegistrySet};
-use crate::storage::InstalledPackage;
+use crate::registry::closure::{self, Candidates, ClosureError, Unsupplied, VersionSource};
+use crate::registry::requirement::VersionRequirement;
+use crate::registry::solve::{HoudiniTarget, Selection};
+use crate::registry::{RegistryEntry, RegistryError, RegistrySet};
+use crate::storage::{InstalledPackage, StorageManager};
 use ledger::{GlobalEntry, Ledger, LedgerError};
 
 #[derive(Debug, Error)]
@@ -39,6 +56,9 @@ pub enum GlobalError {
 
     #[error(transparent)]
     Prefs(#[from] HoudiniPrefsError),
+
+    #[error("'{name}' is not a package identifier. Use the scoped 'creator/slug' form.")]
+    InvalidName { name: String },
 
     #[error("Failed to resolve '{name}' from the configured registries: {source}")]
     Resolution {
@@ -66,10 +86,52 @@ pub enum GlobalError {
         target: HoudiniVersion,
     },
 
+    /// No version of the package asked for fits together with the packages
+    /// it requires and the packages already installed globally for this
+    /// Houdini. Nothing was written.
+    #[error(
+        "'{name}' cannot be installed globally for Houdini {houdini} together with the \
+         packages it requires and the packages already installed there: {source}"
+    )]
+    Unsatisfiable {
+        name: String,
+        houdini: HoudiniVersion,
+        #[source]
+        source: ClosureError,
+    },
+
+    /// The requirements of a package already installed globally cannot be
+    /// read, so an add cannot tell whether a change would break it.
+    #[error(
+        "Cannot tell what '{name}' {version}, installed globally, requires: its store copy \
+         at {} has no readable hpm.toml and no configured registry lists that version. \
+         Reinstall it with `hpm global add {name}@{version}`, or remove it with \
+         `hpm global remove {name}`.",
+        .install_path.display()
+    )]
+    UnknownRequirements {
+        name: String,
+        version: String,
+        install_path: PathBuf,
+    },
+
     #[error("'{name}' is not installed globally for Houdini {version}.")]
     NotInstalled {
         name: String,
         version: HoudiniVersion,
+    },
+
+    /// Another global install still requires the package a remove named.
+    #[error(
+        "'{name}' is required by {}, installed globally for Houdini {version}. \
+         Remove {} first.",
+        .dependents.join(", "),
+        it_or_them(.dependents)
+    )]
+    StillRequired {
+        name: String,
+        version: HoudiniVersion,
+        dependents: Vec<String>,
     },
 
     #[error(
@@ -91,6 +153,10 @@ pub enum GlobalError {
     },
 }
 
+fn it_or_them(names: &[String]) -> &'static str {
+    if names.len() == 1 { "it" } else { "them" }
+}
+
 /// Filename hpm writes into Houdini's user packages directory.
 ///
 /// The `hpm-` prefix marks the file as hpm-owned, so a human reading that
@@ -105,7 +171,7 @@ pub fn manifest_file_name(package: &PackagePath) -> String {
 /// written: one path component, no separators, no `..`, `hpm-` prefixed and
 /// `.json` suffixed.
 ///
-/// Guards the one operation in this module that deletes: a ledger entry is
+/// Guards the operations in this module that delete: a ledger entry is
 /// user-editable data, and joining an absolute or `..`-bearing string onto
 /// the packages directory would reach outside it.
 fn safe_manifest_file_name(candidate: &str) -> Option<&str> {
@@ -133,81 +199,284 @@ pub struct GlobalInstall {
     /// deleted by hand, or by a Houdini reinstall. Reported rather than
     /// silently repaired so the user knows the ledger and disk disagree.
     pub manifest_present: bool,
+    /// False for a package installed only because other global installs
+    /// require it ([`GlobalEntry::explicit`]).
+    pub explicit: bool,
+    /// The global installs that require this package, by scoped name,
+    /// sorted ([`GlobalEntry::required_by`]).
+    pub required_by: Vec<String>,
+}
+
+impl GlobalInstall {
+    fn of(package: &PackagePath, entry: &GlobalEntry, packages_dir: &Path) -> Self {
+        let manifest_path = packages_dir.join(&entry.manifest_file);
+        Self {
+            package: package.to_string(),
+            version: entry.version.clone(),
+            registry: entry.registry.clone(),
+            manifest_present: manifest_path.exists(),
+            manifest_path,
+            install_path: entry.install_path.clone(),
+            explicit: entry.explicit,
+            required_by: entry.required_by.iter().map(ToString::to_string).collect(),
+        }
+    }
+}
+
+/// What [`add`] changed.
+#[derive(Debug, Clone)]
+pub struct GlobalAdd {
+    /// The package asked for.
+    pub package: GlobalInstall,
+    /// The other packages this add wrote a manifest for: packages the one
+    /// asked for requires, directly or through each other, that were not
+    /// installed, were installed at a version a requirement does not accept,
+    /// or had lost their manifest.
+    pub dependencies: Vec<DependencyChange>,
+    /// Packages that were installed only because others required them, and
+    /// that nothing requires after this add (the package asked for moved to
+    /// a version that no longer needs them). Their manifests are deleted.
+    pub removed: Vec<GlobalInstall>,
+}
+
+/// One package [`add`] installed besides the one asked for.
+#[derive(Debug, Clone)]
+pub struct DependencyChange {
+    pub install: GlobalInstall,
+    /// The version that was installed globally before, if any.
+    pub previous_version: Option<String>,
+}
+
+/// What [`remove`] deleted.
+#[derive(Debug, Clone)]
+pub struct GlobalRemove {
+    /// The manifest of the package named.
+    pub manifest_path: PathBuf,
+    /// Packages that were installed only because others required them and
+    /// that nothing still installed requires, removed with it.
+    pub dependencies: Vec<GlobalInstall>,
+}
+
+/// One Houdini version's global installs: its ledger under `hpm_home`, and
+/// the directory its manifests go into. The public functions resolve
+/// `packages_dir` from the platform's Houdini preferences
+/// ([`user_packages_dir`]); tests hand in a temporary one.
+struct Target<'a> {
+    hpm_home: &'a Path,
+    packages_dir: &'a Path,
+    version: HoudiniVersion,
+}
+
+impl Target<'_> {
+    fn ledger_path(&self) -> PathBuf {
+        Ledger::path_for(self.hpm_home, self.version)
+    }
+
+    fn houdini(&self) -> HoudiniTarget {
+        HoudiniTarget {
+            major: self.version.major,
+            minor: self.version.minor,
+            build: self.version.build,
+        }
+    }
+
+    /// The path the ledger records `entry`'s manifest at, refusing a name hpm
+    /// could not have written.
+    fn recorded_manifest(
+        &self,
+        package: &PackagePath,
+        entry: &GlobalEntry,
+    ) -> Result<PathBuf, GlobalError> {
+        // The ledger is a plain JSON file the user can edit, and `Path::join`
+        // with an absolute or `..`-bearing component escapes the base
+        // directory. Deleting outside Houdini's packages directory is exactly
+        // what this module promises never to do, so the recorded name must be
+        // a bare filename hpm could itself have written.
+        let file_name = safe_manifest_file_name(&entry.manifest_file).ok_or_else(|| {
+            GlobalError::UnsafeLedgerEntry {
+                name: package.as_str().to_string(),
+                manifest_file: entry.manifest_file.clone(),
+            }
+        })?;
+        Ok(self.packages_dir.join(file_name))
+    }
 }
 
 /// Everything installed globally for one Houdini version.
 pub fn list(hpm_home: &Path, version: HoudiniVersion) -> Result<Vec<GlobalInstall>, GlobalError> {
-    let ledger = Ledger::load(&Ledger::path_for(hpm_home, version))?;
     let packages_dir = user_packages_dir(version)?;
+    list_in(&Target {
+        hpm_home,
+        packages_dir: &packages_dir,
+        version,
+    })
+}
 
+fn list_in(target: &Target<'_>) -> Result<Vec<GlobalInstall>, GlobalError> {
+    let ledger = Ledger::load(&target.ledger_path())?;
     Ok(ledger
         .iter()
-        .map(|(name, entry)| {
-            let manifest_path = packages_dir.join(&entry.manifest_file);
-            GlobalInstall {
-                package: name.to_string(),
-                version: entry.version.clone(),
-                registry: entry.registry.clone(),
-                manifest_present: manifest_path.exists(),
-                manifest_path,
-                install_path: entry.install_path.clone(),
-            }
-        })
+        .map(|(name, entry)| GlobalInstall::of(name, entry, target.packages_dir))
         .collect())
 }
 
 /// Remove a global install: delete the manifest hpm wrote, drop the ledger
-/// entry.
+/// entry, and do the same for every package that was installed only because
+/// others required it and that nothing still installed requires.
 ///
-/// Only the exact file named in the ledger is deleted. The CAS bytes stay —
+/// A package another global install still requires is not removed: the
+/// error names the packages that require it.
+///
+/// Only the exact files named in the ledger are deleted. The CAS bytes stay —
 /// they may be shared with a project, and `hpm clean` is the one command that
 /// removes store content.
 pub fn remove(
     hpm_home: &Path,
     version: HoudiniVersion,
     package: &PackagePath,
-) -> Result<PathBuf, GlobalError> {
-    let ledger_path = Ledger::path_for(hpm_home, version);
-    let mut ledger = Ledger::load(&ledger_path)?;
-
-    let entry = ledger
-        .remove(package)
-        .ok_or_else(|| GlobalError::NotInstalled {
-            name: package.as_str().to_string(),
+) -> Result<GlobalRemove, GlobalError> {
+    let packages_dir = user_packages_dir(version)?;
+    remove_in(
+        &Target {
+            hpm_home,
+            packages_dir: &packages_dir,
             version,
-        })?;
+        },
+        package,
+    )
+}
 
-    // The ledger is a plain JSON file the user can edit, and `Path::join`
-    // with an absolute or `..`-bearing component escapes the base directory.
-    // Deleting outside Houdini's packages directory is exactly what this
-    // module promises never to do, so the recorded name must be a bare
-    // filename hpm could itself have written.
-    let file_name = safe_manifest_file_name(&entry.manifest_file).ok_or_else(|| {
-        GlobalError::UnsafeLedgerEntry {
+fn remove_in(target: &Target<'_>, package: &PackagePath) -> Result<GlobalRemove, GlobalError> {
+    let ledger_path = target.ledger_path();
+    let ledger = Ledger::load(&ledger_path)?;
+    if ledger.get(package).is_none() {
+        return Err(GlobalError::NotInstalled {
             name: package.as_str().to_string(),
-            manifest_file: entry.manifest_file.clone(),
-        }
-    })?;
-
-    let manifest_path = user_packages_dir(version)?.join(file_name);
-    match std::fs::remove_file(&manifest_path) {
-        Ok(()) => debug!("Removed global manifest {}", manifest_path.display()),
-        // Already gone is success: the ledger entry is what we're really
-        // clearing, and leaving it behind would make the package permanently
-        // unremovable.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            warn!(
-                "Global manifest {} was already absent",
-                manifest_path.display()
-            );
-        }
-        Err(e) => {
-            return Err(IoOp::wrap("remove global Houdini manifest", &manifest_path, e).into());
-        }
+            version: target.version,
+        });
     }
 
-    ledger.save(&ledger_path)?;
-    Ok(manifest_path)
+    // What stays: every other package asked for, and everything those
+    // require, directly or through each other.
+    let requires = requirement_graph(&ledger);
+    let roots = ledger
+        .iter()
+        .filter(|(p, e)| e.explicit && *p != package)
+        .map(|(p, _)| p.clone());
+    let keep = reachable_from(roots, &requires);
+    if keep.contains(package) {
+        return Err(GlobalError::StillRequired {
+            name: package.as_str().to_string(),
+            version: target.version,
+            dependents: keep
+                .iter()
+                .filter(|p| requires.get(*p).is_some_and(|r| r.contains(package)))
+                .map(ToString::to_string)
+                .collect(),
+        });
+    }
+
+    // Every name is checked before anything is deleted, so a hand-edited
+    // entry stops the remove with nothing changed.
+    let mut gone: Vec<(PackagePath, PathBuf)> = Vec::new();
+    for (p, entry) in ledger.iter().filter(|(p, _)| !keep.contains(*p)) {
+        gone.push((p.clone(), target.recorded_manifest(p, entry)?));
+    }
+
+    let mut next = Ledger::default();
+    for (p, entry) in ledger.iter().filter(|(p, _)| keep.contains(*p)) {
+        let required_by = keep
+            .iter()
+            .filter(|q| requires.get(*q).is_some_and(|r| r.contains(p)))
+            .cloned()
+            .collect();
+        next.insert(
+            p,
+            GlobalEntry {
+                required_by,
+                ..entry.clone()
+            },
+        );
+    }
+
+    let mut journal = Journal::default();
+    let committed = (|| {
+        for (_, path) in &gone {
+            journal.delete(path)?;
+        }
+        next.save(&ledger_path)?;
+        Ok::<(), GlobalError>(())
+    })();
+    if let Err(e) = committed {
+        journal.undo();
+        return Err(e);
+    }
+
+    let mut removed = GlobalRemove {
+        manifest_path: PathBuf::new(),
+        dependencies: Vec::new(),
+    };
+    for (p, path) in gone {
+        if &p == package {
+            removed.manifest_path = path;
+        } else if let Some(entry) = ledger.get(&p) {
+            info!(
+                "Removed {}@{}, which only {} required",
+                p,
+                entry.version,
+                package.as_str()
+            );
+            removed
+                .dependencies
+                .push(GlobalInstall::of(&p, entry, target.packages_dir));
+        }
+    }
+    Ok(removed)
+}
+
+/// Which installed packages each installed package requires: what its store
+/// copy's `hpm.toml` asks for, and what the ledger records
+/// ([`GlobalEntry::required_by`]). Both, so that a ledger an older hpm wrote,
+/// which records nothing, still shows a requirement its packages declare,
+/// and a store copy that cannot be read does not hide one the ledger knows.
+fn requirement_graph(ledger: &Ledger) -> BTreeMap<PackagePath, BTreeSet<PackagePath>> {
+    let mut graph: BTreeMap<PackagePath, BTreeSet<PackagePath>> = BTreeMap::new();
+    for (p, entry) in ledger.iter() {
+        for r in &entry.required_by {
+            if r != p && ledger.get(r).is_some() {
+                graph.entry(r.clone()).or_default().insert(p.clone());
+            }
+        }
+        let Ok(manifest) = PackageManifest::from_path(&entry.install_path.join("hpm.toml")) else {
+            continue;
+        };
+        for dep in closure::registry_requirements(&manifest) {
+            if let Ok(d) = PackagePath::new(dep.name)
+                && &d != p
+                && ledger.get(&d).is_some()
+            {
+                graph.entry(p.clone()).or_default().insert(d);
+            }
+        }
+    }
+    graph
+}
+
+/// `roots` and everything they require in `graph`, directly or through each
+/// other.
+fn reachable_from(
+    roots: impl IntoIterator<Item = PackagePath>,
+    graph: &BTreeMap<PackagePath, BTreeSet<PackagePath>>,
+) -> BTreeSet<PackagePath> {
+    let mut reached = BTreeSet::new();
+    let mut queue: Vec<PackagePath> = roots.into_iter().collect();
+    while let Some(p) = queue.pop() {
+        if let Some(next) = graph.get(&p) {
+            queue.extend(next.iter().filter(|n| !reached.contains(*n)).cloned());
+        }
+        reached.insert(p);
+    }
+    reached
 }
 
 /// Check a package against the Houdini version it is being installed for.
@@ -235,140 +504,713 @@ pub fn check_compatible(
     })
 }
 
-/// Resolve `name` at `version_req` through `registries`, honouring a pin.
-pub async fn resolve_entry(
+/// Install `name` globally for one Houdini version, with every package its
+/// version requires, directly or through each other.
+///
+/// The set is chosen the way a project sync chooses one
+/// ([`closure::select_closed`], through the configured registries; the
+/// `registry` pin applies to `name` alone, as a dependency's `registry` key
+/// does in a manifest). The packages already installed globally for this
+/// Houdini take part at the versions installed: those asked for by name are
+/// kept, those installed for another package are kept while something
+/// requires them. `name` gets the newest version `version_req` admits for
+/// which a set fits, and when that version requires a newer version of an
+/// installed package, the package moves to the newest version that fits,
+/// provided every other installed package's requirements still hold. Only
+/// the packages that have to move do; a package `name` cannot come to
+/// require never moves, and none moves to an older version. When nothing
+/// fits, the add fails, naming the packages that disagree.
+///
+/// Every package of the set that is not already installed at its chosen
+/// version gets its own install: fetched into the shared CAS (or reused from
+/// it), checked against the Houdini version, its Python dependencies
+/// resolved, and its own manifest written into Houdini's user packages
+/// directory. The ledger records which packages were asked for and which
+/// packages require each one. A package that was installed only for others
+/// and that nothing requires any more is removed.
+///
+/// Every check runs before anything is written: a rejected install (no set
+/// fits, a package of the set does not support this Houdini, a fetch or a
+/// Python resolution fails) leaves the manifests and the ledger as they
+/// were. A write that fails part way puts back the files already written.
+pub async fn add(
+    config: &hpm_config::Config,
+    storage: &StorageManager,
+    fetcher: &ArchiveFetcher,
+    registries: &RegistrySet,
+    version: HoudiniVersion,
+    name: &str,
+    version_req: &str,
+    registry: Option<&str>,
+) -> Result<GlobalAdd, GlobalError> {
+    let packages_dir = user_packages_dir(version)?;
+    let target = Target {
+        hpm_home: &config.storage.home_dir,
+        packages_dir: &packages_dir,
+        version,
+    };
+    let python = crate::python::PythonHome::for_storage(&config.storage);
+    let tools = Tools {
+        storage,
+        fetcher,
+        registries,
+        python: &python,
+    };
+    add_in(&target, &tools, name, version_req, registry).await
+}
+
+/// What an add installs with.
+struct Tools<'a> {
+    storage: &'a StorageManager,
+    fetcher: &'a ArchiveFetcher,
+    registries: &'a RegistrySet,
+    python: &'a crate::python::PythonHome,
+}
+
+/// One package of the set an add chose.
+struct Planned {
+    path: PackagePath,
+    version: String,
+    /// The packages of the set this version requires.
+    requires: BTreeSet<PackagePath>,
+    explicit: bool,
+    registry: Option<String>,
+    before: Option<GlobalEntry>,
+    /// Install it and write its manifest: it is the package asked for, it
+    /// was not installed at this version, or its manifest is gone.
+    write: bool,
+}
+
+async fn add_in(
+    target: &Target<'_>,
+    tools: &Tools<'_>,
+    name: &str,
+    version_req: &str,
+    registry: Option<&str>,
+) -> Result<GlobalAdd, GlobalError> {
+    let package = PackagePath::new(name).map_err(|_| GlobalError::InvalidName {
+        name: name.to_string(),
+    })?;
+    let ledger_path = target.ledger_path();
+    let ledger = Ledger::load(&ledger_path)?;
+
+    let requested = requested_candidates(tools.registries, name, version_req, registry).await?;
+    let mut held = Vec::new();
+    for (p, entry) in ledger.iter().filter(|(p, _)| **p != package) {
+        held.push(Held::load(p, entry, tools.registries).await?);
+    }
+
+    let mut source = Remembered {
+        inner: crate::project::RegistrySource {
+            set: Some(tools.registries),
+        },
+        answers: HashMap::new(),
+    };
+    let selections = choose_set(
+        &requested,
+        &mut held,
+        tools.registries,
+        target.houdini(),
+        &mut source,
+    )
+    .await
+    .map_err(|source| GlobalError::Unsatisfiable {
+        name: name.to_string(),
+        houdini: target.version,
+        source,
+    })?;
+
+    let plan = plan(target, &ledger, &package, registry, &selections)?;
+    let installed = install_plan(target, tools, &plan).await?;
+    let next = next_ledger(&plan, &installed);
+
+    // The packages nothing requires any more, and the old file of a package
+    // whose manifest name changed, go once the new manifests are in place.
+    let mut deletions: Vec<PathBuf> = Vec::new();
+    let mut orphans: Vec<(&PackagePath, &GlobalEntry)> = Vec::new();
+    for (p, entry) in ledger.iter() {
+        match next.get(p) {
+            None => {
+                deletions.push(target.recorded_manifest(p, entry)?);
+                orphans.push((p, entry));
+            }
+            Some(now) if now.manifest_file != entry.manifest_file => {
+                if let Ok(old) = target.recorded_manifest(p, entry) {
+                    deletions.push(old);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    let mut journal = Journal::default();
+    let committed = (|| {
+        std::fs::create_dir_all(target.packages_dir).map_err(|e| {
+            IoOp::wrap(
+                "create Houdini user packages directory",
+                target.packages_dir,
+                e,
+            )
+        })?;
+        for (path, bytes) in installed.values().map(|i| (&i.manifest_path, &i.bytes)) {
+            journal.write(path, bytes)?;
+        }
+        for path in &deletions {
+            journal.delete(path)?;
+        }
+        next.save(&ledger_path)?;
+        Ok::<(), GlobalError>(())
+    })();
+    if let Err(e) = committed {
+        journal.undo();
+        return Err(e);
+    }
+
+    let install_of = |p: &Planned| {
+        let entry = next
+            .get(&p.path)
+            .expect("every planned package is in the ledger");
+        GlobalInstall::of(&p.path, entry, target.packages_dir)
+    };
+    let mut added = None;
+    let mut dependencies = Vec::new();
+    for p in &plan {
+        if p.path == package {
+            added = Some(install_of(p));
+        } else if p.write {
+            dependencies.push(DependencyChange {
+                install: install_of(p),
+                previous_version: p.before.as_ref().map(|b| b.version.clone()),
+            });
+        }
+    }
+    for p in plan.iter().filter(|p| p.write) {
+        info!(
+            "Globally installed {}@{} for Houdini {}",
+            p.path, p.version, target.version
+        );
+    }
+    let removed = orphans
+        .into_iter()
+        .map(|(p, entry)| {
+            info!(
+                "Removed {}@{}: no global install requires it any more",
+                p, entry.version
+            );
+            GlobalInstall::of(p, entry, target.packages_dir)
+        })
+        .collect();
+    Ok(GlobalAdd {
+        package: added.expect("the package asked for is always chosen"),
+        dependencies,
+        removed,
+    })
+}
+
+/// The versions of `name` the add may choose: the exact version asked for,
+/// or every version the requirement admits.
+async fn requested_candidates(
     registries: &RegistrySet,
     name: &str,
     version_req: &str,
     registry: Option<&str>,
-) -> Result<crate::registry::RegistryEntry, GlobalError> {
+) -> Result<Candidates, GlobalError> {
     if registries.is_empty() {
         return Err(GlobalError::NoRegistries {
             name: name.to_string(),
         });
     }
-    registries
-        .resolve_in(name, version_req, registry)
-        .await
-        .map_err(|source| GlobalError::Resolution {
-            name: name.to_string(),
-            source: Box::new(source),
-        })
-}
-
-/// Write the Houdini manifest for `installed` into the user packages
-/// directory and record it in the ledger.
-///
-/// `venv_site_packages` mirrors the project path: packages declaring Python
-/// dependencies get the shared venv's `site-packages` on `PYTHONPATH`.
-pub fn write_install(
-    hpm_home: &Path,
-    version: HoudiniVersion,
-    installed: &InstalledPackage,
-    venv_site_packages: Option<&Path>,
-    registry: Option<&str>,
-) -> Result<PathBuf, GlobalError> {
-    let package = &installed.manifest.package.path;
-
-    // Identical to what a project install would emit — same builder, no
-    // project-level [runtime] overrides, since there is no project.
-    let houdini_package = build_houdini_package(installed, venv_site_packages, &IndexMap::new())
-        .map_err(|e| GlobalError::Project(Box::new(e)))?;
-
-    let packages_dir = user_packages_dir(version)?;
-    std::fs::create_dir_all(&packages_dir)
-        .map_err(|e| IoOp::wrap("create Houdini user packages directory", &packages_dir, e))?;
-
-    let file_name = manifest_file_name(package);
-    let manifest_path = packages_dir.join(&file_name);
-    let content = serde_json::to_vec_pretty(&houdini_package).map_err(|source| {
-        GlobalError::ManifestSerialize {
-            path: manifest_path.clone(),
-            source,
-        }
+    let resolution = |source: RegistryError| GlobalError::Resolution {
+        name: name.to_string(),
+        source: Box::new(source),
+    };
+    let requirement = VersionRequirement::parse(version_req).map_err(|e| {
+        resolution(RegistryError::ParseError(format!(
+            "Invalid version requirement '{version_req}': {e}"
+        )))
     })?;
-    atomic_write(&manifest_path, content)?;
-
-    let ledger_path = Ledger::path_for(hpm_home, version);
-    let mut ledger = Ledger::load(&ledger_path)?;
-    ledger.insert(
-        package,
-        GlobalEntry {
-            version: installed.version.clone(),
-            registry: registry.map(str::to_string),
-            manifest_file: file_name,
-            install_path: installed.install_path.clone(),
-        },
-    );
-    ledger.save(&ledger_path)?;
-
-    info!(
-        "Globally installed {}@{} for Houdini {}",
-        package.as_str(),
-        installed.version,
-        version
-    );
-    Ok(manifest_path)
+    if let VersionRequirement::Exact(_) = requirement {
+        // Looked up directly, so a yanked version can still be asked for by
+        // name, and the registry picks the build for this host.
+        let entry = registries
+            .get_version_in(name, version_req.trim(), registry)
+            .await
+            .map_err(resolution)?;
+        return Ok(Candidates {
+            name: name.to_string(),
+            pin: Some(entry.version.clone()),
+            versions: vec![entry],
+            on_disk: false,
+        });
+    }
+    let versions: Vec<RegistryEntry> = registries
+        .get_versions_in(name, registry)
+        .await
+        .map_err(resolution)?
+        .into_iter()
+        .filter(|e| semver::Version::parse(&e.version).is_ok_and(|v| requirement.matches(&v)))
+        .collect();
+    if versions.is_empty() {
+        return Err(resolution(RegistryError::VersionNotFound {
+            name: name.to_string(),
+            version: version_req.to_string(),
+        }));
+    }
+    Ok(Candidates {
+        name: name.to_string(),
+        pin: None,
+        versions,
+        on_disk: false,
+    })
 }
 
-/// Install `name` globally for one Houdini version.
+/// A package already installed globally, as an add's choice sees it.
+struct Held {
+    package: PackagePath,
+    entry: GlobalEntry,
+    /// The installed version, requiring what its store copy's `hpm.toml`
+    /// requires.
+    installed: RegistryEntry,
+    /// Its newer versions, once an add has needed to look ([`Held::newer`]).
+    newer: Option<Vec<RegistryEntry>>,
+}
+
+impl Held {
+    /// What `entry` requires comes from its store copy, as a project sync
+    /// reads a pinned package already in the store, and from the registry
+    /// when that copy cannot be read.
+    async fn load(
+        package: &PackagePath,
+        entry: &GlobalEntry,
+        registries: &RegistrySet,
+    ) -> Result<Self, GlobalError> {
+        let installed = match PackageManifest::from_path(&entry.install_path.join("hpm.toml")) {
+            Ok(manifest) => RegistryEntry {
+                version: entry.version.clone(),
+                ..closure::entry_of(package.as_str(), &manifest)
+            },
+            Err(e) => {
+                debug!(
+                    "The store copy of {}@{} is unreadable ({e}); asking the registry",
+                    package, entry.version
+                );
+                registries
+                    .get_version_in(package.as_str(), &entry.version, entry.registry.as_deref())
+                    .await
+                    .map_err(|_| GlobalError::UnknownRequirements {
+                        name: package.to_string(),
+                        version: entry.version.clone(),
+                        install_path: entry.install_path.clone(),
+                    })?
+            }
+        };
+        Ok(Self {
+            package: package.clone(),
+            entry: entry.clone(),
+            installed,
+            newer: None,
+        })
+    }
+
+    fn name(&self) -> &str {
+        self.package.as_str()
+    }
+
+    /// The versions newer than the installed one, from the registry it was
+    /// installed from (any, when it recorded none). A registry that cannot
+    /// list them offers none, which keeps the package where it is.
+    async fn newer(&mut self, registries: &RegistrySet) -> &[RegistryEntry] {
+        if self.newer.is_none() {
+            let installed = semver::Version::parse(&self.entry.version).ok();
+            let listed = registries
+                .get_versions_in(self.name(), self.entry.registry.as_deref())
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("Could not list the versions of {}: {e}", self.package);
+                    Vec::new()
+                });
+            self.newer = Some(
+                listed
+                    .into_iter()
+                    .filter(|e| {
+                        semver::Version::parse(&e.version)
+                            .is_ok_and(|v| installed.as_ref().is_some_and(|i| &v > i))
+                    })
+                    .collect(),
+            );
+        }
+        self.newer.as_deref().unwrap_or_default()
+    }
+
+    /// Kept at the installed version.
+    fn pinned(&self) -> Candidates {
+        Candidates {
+            name: self.name().to_string(),
+            pin: Some(self.entry.version.clone()),
+            versions: vec![self.installed.clone()],
+            on_disk: false,
+        }
+    }
+
+    /// Free to stay, or to move to a newer version.
+    fn movable(&self) -> Candidates {
+        let mut versions = vec![self.installed.clone()];
+        versions.extend(self.newer.iter().flatten().cloned());
+        Candidates {
+            name: self.name().to_string(),
+            pin: None,
+            versions,
+            on_disk: false,
+        }
+    }
+}
+
+/// [`crate::project::RegistrySource`], remembering each answer: an add may
+/// choose several times, and asks the registries about each package once.
+struct Remembered<'a> {
+    inner: crate::project::RegistrySource<'a>,
+    answers: HashMap<String, Result<Vec<RegistryEntry>, Unsupplied>>,
+}
+
+impl VersionSource for Remembered<'_> {
+    async fn versions(&mut self, name: &str) -> Result<Vec<RegistryEntry>, Unsupplied> {
+        if let Some(answer) = self.answers.get(name) {
+            return answer.clone();
+        }
+        let answer = self.inner.versions(name).await;
+        self.answers.insert(name.to_string(), answer.clone());
+        answer
+    }
+}
+
+/// Choose the set: the package asked for, the installed packages asked for,
+/// and what those require.
 ///
-/// Mirrors the project install path step for step — resolve through the
-/// configured registries, fetch into the shared CAS, resolve Python
-/// dependencies into a shared venv, emit a Houdini manifest — with the
-/// manifest landing in Houdini's user packages directory and the result
-/// recorded in the ledger.
-///
-/// The compatibility check runs *after* resolution (the manifest is only
-/// known once the package is fetched) but *before* anything is written, so a
-/// rejected install leaves no manifest and no ledger entry behind.
-pub async fn add(
-    config: &hpm_config::Config,
-    storage: &crate::storage::StorageManager,
-    fetcher: &crate::archive_fetcher::ArchiveFetcher,
+/// The package asked for gets the newest of its versions that some set
+/// fits, with every installed package it could come to require free to move
+/// up: asking for a package means its newest version, not an older one that
+/// happens to suit what is installed. Then, with it held at that version,
+/// the installed packages move as little as they can: not at all when the
+/// set fits them where they are; otherwise each in turn goes back to its
+/// installed version whenever the set still fits with it there, so only the
+/// packages that had to move do.
+async fn choose_set(
+    requested: &Candidates,
+    held: &mut [Held],
     registries: &RegistrySet,
-    version: HoudiniVersion,
-    name: &str,
-    version_req: &str,
+    houdini: HoudiniTarget,
+    source: &mut Remembered<'_>,
+) -> Result<Vec<Selection>, ClosureError> {
+    let movable = could_require(requested, held, registries, source).await;
+    let widest = choose(requested, held, &movable, houdini, source).await?;
+    if movable.is_empty() {
+        return Ok(widest);
+    }
+    // Selections come back with the listed packages first, and the package
+    // asked for is listed first.
+    let chosen = widest[0].clone();
+    let requested = Candidates {
+        pin: Some(chosen.version.clone()),
+        versions: chosen.entry.iter().cloned().collect(),
+        ..requested.clone()
+    };
+    let mut moving = BTreeSet::new();
+    if let Ok(kept) = choose(&requested, held, &moving, houdini, source).await {
+        return Ok(kept);
+    }
+    moving.clone_from(&movable);
+    let mut best = widest;
+    for name in &movable {
+        moving.remove(name);
+        match choose(&requested, held, &moving, houdini, source).await {
+            Ok(selections) => best = selections,
+            Err(_) => {
+                moving.insert(name.clone());
+            }
+        }
+    }
+    info!(
+        "Moving {} to newer versions: {} {} requires it",
+        moving.iter().cloned().collect::<Vec<_>>().join(", "),
+        requested.name,
+        chosen.version
+    );
+    Ok(best)
+}
+
+/// One choice: the installed packages named in `moving` free to move up,
+/// the rest held at their versions. Those asked for are listed like the
+/// package asked for; those installed for others are offered, so they stay
+/// exactly when something still requires them.
+async fn choose(
+    requested: &Candidates,
+    held: &[Held],
+    moving: &BTreeSet<String>,
+    houdini: HoudiniTarget,
+    source: &mut Remembered<'_>,
+) -> Result<Vec<Selection>, ClosureError> {
+    let mut listed = vec![requested.clone()];
+    let mut supplied = Vec::new();
+    for h in held {
+        let candidates = if moving.contains(h.name()) {
+            h.movable()
+        } else {
+            h.pinned()
+        };
+        if h.entry.explicit {
+            listed.push(candidates);
+        } else {
+            supplied.push(candidates);
+        }
+    }
+    closure::select_closed(&listed, &supplied, Some(houdini), source, |_| false).await
+}
+
+/// The installed packages that some version `requested` may take could
+/// require, directly or through each other: the ones an add may move.
+async fn could_require(
+    requested: &Candidates,
+    held: &mut [Held],
+    registries: &RegistrySet,
+    source: &mut Remembered<'_>,
+) -> BTreeSet<String> {
+    let deps_of = |versions: &[RegistryEntry]| -> Vec<String> {
+        versions
+            .iter()
+            .flat_map(|e| e.deps.iter().map(|d| d.name.clone()))
+            .collect()
+    };
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    let mut queue = deps_of(&requested.versions);
+    while let Some(name) = queue.pop() {
+        if name == requested.name || !reached.insert(name.clone()) {
+            continue;
+        }
+        match held.iter_mut().find(|h| h.name() == name) {
+            Some(h) => {
+                queue.extend(deps_of(std::slice::from_ref(&h.installed)));
+                queue.extend(deps_of(h.newer(registries).await));
+            }
+            None => queue.extend(deps_of(&source.versions(&name).await.unwrap_or_default())),
+        }
+    }
+    held.iter()
+        .map(|h| h.name().to_string())
+        .filter(|n| reached.contains(n))
+        .collect()
+}
+
+/// The chosen set as the ledger will hold it, each package marked for
+/// writing when it needs a new install.
+fn plan(
+    target: &Target<'_>,
+    ledger: &Ledger,
+    package: &PackagePath,
     registry: Option<&str>,
-) -> Result<GlobalInstall, GlobalError> {
-    let entry = resolve_entry(registries, name, version_req, registry).await?;
+    selections: &[Selection],
+) -> Result<Vec<Planned>, GlobalError> {
+    let mut paths = Vec::with_capacity(selections.len());
+    for sel in selections {
+        paths.push(
+            PackagePath::new(sel.name.as_str()).map_err(|_| GlobalError::InvalidName {
+                name: sel.name.clone(),
+            })?,
+        );
+    }
+    let mut plan = Vec::with_capacity(selections.len());
+    for (sel, path) in selections.iter().zip(&paths) {
+        let before = ledger.get(path).cloned();
+        let asked = path == package;
+        let present = before.as_ref().is_some_and(|b| {
+            b.version == sel.version && target.recorded_manifest(path, b).is_ok_and(|m| m.is_file())
+        });
+        let requires = sel
+            .entry
+            .iter()
+            .flat_map(|e| e.deps.iter())
+            .filter_map(|d| paths.iter().find(|p| p.as_str() == d.name))
+            .filter(|d| *d != path)
+            .cloned()
+            .collect();
+        plan.push(Planned {
+            path: path.clone(),
+            version: sel.version.clone(),
+            requires,
+            explicit: asked || before.as_ref().is_some_and(|b| b.explicit),
+            registry: if asked {
+                registry.map(str::to_string)
+            } else {
+                before.as_ref().and_then(|b| b.registry.clone())
+            },
+            write: asked || !present,
+            before,
+        });
+    }
+    Ok(plan)
+}
 
-    let source = crate::package_source::PackageSource::url(entry.dl.clone(), &entry.version)
-        .and_then(|s| s.with_registry_checksum(entry.cksum.as_deref()))
-        .map_err(|e| GlobalError::Project(Box::new(e.into())))?;
+/// A package of the set installed into the store, with the manifest bytes
+/// that will go into Houdini's packages directory.
+struct Installed {
+    install_path: PathBuf,
+    manifest_path: PathBuf,
+    bytes: Vec<u8>,
+}
 
-    let (installed, _checksum) =
-        crate::project::fetch_and_install_pkg(storage, fetcher, name, &entry.version, source, None)
-            .await
-            .map_err(|e| GlobalError::Project(Box::new(e)))?;
+/// Install every package of `plan` marked for writing — fetch or reuse its
+/// store copy, check it supports the Houdini version, resolve its Python
+/// dependencies — and render its manifest. Writes nothing into Houdini's
+/// packages directory or the ledger: any failure here leaves both alone.
+async fn install_plan(
+    target: &Target<'_>,
+    tools: &Tools<'_>,
+    plan: &[Planned],
+) -> Result<BTreeMap<PackagePath, Installed>, GlobalError> {
+    let project = |e: crate::project::ProjectError| GlobalError::Project(Box::new(e));
+    let all_installed = tools
+        .storage
+        .list_installed()
+        .map_err(|e| project(e.into()))?;
 
-    check_compatible(&installed.manifest, version)?;
+    // Every package is fetched and checked before any Python work, so a
+    // package that does not support this Houdini fails the add early.
+    let mut fetched: Vec<(&Planned, InstalledPackage)> = Vec::new();
+    for p in plan.iter().filter(|p| p.write) {
+        let spec = DependencySpec::Registry {
+            version: p.version.clone(),
+            registry: p.registry.clone(),
+            optional: false,
+        };
+        let outcome = crate::project::install_one_dep(
+            tools.storage,
+            tools.fetcher,
+            Some(tools.registries),
+            &all_installed,
+            p.path.as_str(),
+            &spec,
+            None,
+        )
+        .await
+        .map_err(project)?;
+        check_compatible(&outcome.package.manifest, target.version)?;
+        fetched.push((p, outcome.package));
+    }
 
-    let venv_site_packages = resolve_global_python(
-        &crate::python::PythonHome::for_storage(&config.storage),
-        &installed,
-        version,
-    )
-    .await?;
+    let mut installed = BTreeMap::new();
+    for (p, pkg) in fetched {
+        let venv_site_packages = resolve_global_python(tools.python, &pkg, target.version).await?;
+        // Identical to what a project install would emit — same builder, no
+        // project-level [runtime] overrides, since there is no project.
+        let houdini_package =
+            build_houdini_package(&pkg, venv_site_packages.as_deref(), &IndexMap::new())
+                .map_err(project)?;
+        let manifest_path = target.packages_dir.join(manifest_file_name(&p.path));
+        let bytes = serde_json::to_vec_pretty(&houdini_package).map_err(|source| {
+            GlobalError::ManifestSerialize {
+                path: manifest_path.clone(),
+                source,
+            }
+        })?;
+        installed.insert(
+            p.path.clone(),
+            Installed {
+                install_path: pkg.install_path,
+                manifest_path,
+                bytes,
+            },
+        );
+    }
+    Ok(installed)
+}
 
-    let hpm_home = &config.storage.home_dir;
-    let manifest_path = write_install(
-        hpm_home,
-        version,
-        &installed,
-        venv_site_packages.as_deref(),
-        registry,
-    )?;
+/// The ledger after the add: exactly the chosen set, each package recording
+/// whether it was asked for and which packages of the set require it.
+fn next_ledger(plan: &[Planned], installed: &BTreeMap<PackagePath, Installed>) -> Ledger {
+    let mut next = Ledger::default();
+    for p in plan {
+        let (manifest_file, install_path) = match installed.get(&p.path) {
+            Some(i) => (manifest_file_name(&p.path), i.install_path.clone()),
+            None => {
+                let before = p
+                    .before
+                    .as_ref()
+                    .expect("a package not written was installed before");
+                (before.manifest_file.clone(), before.install_path.clone())
+            }
+        };
+        next.insert(
+            &p.path,
+            GlobalEntry {
+                version: p.version.clone(),
+                registry: p.registry.clone(),
+                manifest_file,
+                install_path,
+                explicit: p.explicit,
+                required_by: plan
+                    .iter()
+                    .filter(|q| q.requires.contains(&p.path))
+                    .map(|q| q.path.clone())
+                    .collect(),
+            },
+        );
+    }
+    next
+}
 
-    Ok(GlobalInstall {
-        package: installed.manifest.package.identifier().to_string(),
-        version: installed.version.clone(),
-        registry: registry.map(str::to_string),
-        manifest_present: true,
-        manifest_path,
-        install_path: installed.install_path,
-    })
+/// The files an add or a remove changed in Houdini's packages directory,
+/// with what each held before, so a failure part way puts every one back.
+#[derive(Default)]
+struct Journal {
+    changed: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl Journal {
+    fn read(path: &Path) -> Result<Option<Vec<u8>>, GlobalError> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(IoOp::wrap("read global Houdini manifest", path, e).into()),
+        }
+    }
+
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<(), GlobalError> {
+        let before = Self::read(path)?;
+        atomic_write(path, bytes)?;
+        self.changed.push((path.to_path_buf(), before));
+        Ok(())
+    }
+
+    fn delete(&mut self, path: &Path) -> Result<(), GlobalError> {
+        let Some(before) = Self::read(path)? else {
+            // Already gone is success: the ledger entry is what is really
+            // being cleared, and leaving it behind would make the package
+            // permanently unremovable.
+            warn!("Global manifest {} was already absent", path.display());
+            return Ok(());
+        };
+        match std::fs::remove_file(path) {
+            Ok(()) => debug!("Removed global manifest {}", path.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(IoOp::wrap("remove global Houdini manifest", path, e).into());
+            }
+        }
+        self.changed.push((path.to_path_buf(), Some(before)));
+        Ok(())
+    }
+
+    /// Put every changed file back as it was, newest change first.
+    fn undo(self) {
+        for (path, before) in self.changed.into_iter().rev() {
+            let restored = match before {
+                Some(bytes) => atomic_write(&path, bytes).map_err(|e| e.to_string()),
+                None => std::fs::remove_file(&path).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = restored {
+                warn!("Could not restore {}: {e}", path.display());
+            }
+        }
+    }
 }
 
 /// Resolve a globally installed package's Python dependencies into the shared

@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `hpm global add` installed only the package named, not the packages it
+  requires, so Houdini loaded a package whose requirements were missing. It
+  now installs those too, and what they require, each as a global install
+  of its own: its own manifest, its Houdini compatibility checked, its
+  Python dependencies set up. Versions are chosen the way `hpm install`
+  chooses a project's, together with what is already installed globally for
+  that Houdini version. A required package installed at a version that
+  meets the requirement is kept; one installed at a version that does not
+  moves up to the newest version that does, provided every other global
+  install's requirements still hold. When no set of versions fits, or a
+  package of the set does not support that Houdini version, the add fails
+  before anything is written and says which requirement cannot be met.
+
+### Changed
+
+- `hpm global remove` refuses to remove a package another global install
+  requires, and names the packages that require it. Removing a package also
+  removes the packages that were installed only because something required
+  them, once nothing installed globally requires them any more.
+  `hpm global list` marks those packages with what requires them, as in
+  `(dependency of acme/rock-tools)`.
+- The global ledger now records which packages were added by name and which
+  packages require each one. A ledger written by an earlier hpm loads with
+  every package in it counted as added by name, so those packages are only
+  removed when you remove them by name.
+- For applications embedding hpm: `global::add` returns a `GlobalAdd` (the
+  package's `GlobalInstall`, the required packages it installed or moved,
+  and the packages it removed because nothing requires them any more)
+  instead of a `GlobalInstall`, and `global::remove` returns a
+  `GlobalRemove` (the manifest path and the required packages removed with
+  it) instead of the manifest path. `GlobalInstall` and
+  `global::ledger::GlobalEntry` gain `explicit` and `required_by`.
+  `GlobalError` gains `InvalidName`, `Unsatisfiable`, `UnknownRequirements`
+  and `StillRequired`. `global::resolve_entry` and `global::write_install`
+  are removed: they installed a single package without what it requires;
+  use `global::add`.
+
 ## [0.46.0] - 2026-11-24
 
 ### Added

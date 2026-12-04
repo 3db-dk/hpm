@@ -329,7 +329,7 @@ impl ProjectManager {
         }
 
         let mut source = RegistrySource {
-            set: registry_set.clone(),
+            set: registry_set.as_deref(),
         };
         let excluded = |name: &str| options.excluded.contains(name);
         let selections = if options.refresh {
@@ -507,18 +507,19 @@ fn houdini_target(lower_bound: &str) -> Option<crate::registry::solve::HoudiniTa
 }
 
 /// Where a sync finds the versions of a package the project does not list:
-/// the project's registries, first one that has it.
-struct RegistrySource {
-    set: Option<Arc<crate::registry::RegistrySet>>,
+/// the project's registries, first one that has it. `hpm global add` finds
+/// the packages a global install requires the same way.
+pub(crate) struct RegistrySource<'a> {
+    pub(crate) set: Option<&'a crate::registry::RegistrySet>,
 }
 
-impl crate::registry::closure::VersionSource for RegistrySource {
+impl crate::registry::closure::VersionSource for RegistrySource<'_> {
     async fn versions(
         &mut self,
         name: &str,
     ) -> Result<Vec<crate::registry::RegistryEntry>, crate::registry::closure::Unsupplied> {
         use crate::registry::closure::Unsupplied;
-        match self.set.as_deref() {
+        match self.set {
             Some(set) if !set.is_empty() => set
                 .get_versions(name)
                 .await
@@ -604,7 +605,10 @@ async fn verify_locked(
 /// they're known: fresh fetches get both, `Url`-spec short-circuits get the
 /// URL only, `Registry` short-circuits get neither (the lockfile builder
 /// can backfill those from the prior lockfile).
-pub(super) async fn install_one_dep(
+///
+/// `pub(crate)` so `hpm global add` installs each package of its set through
+/// the identical store-reuse, fetch and CAS path as a project sync.
+pub(crate) async fn install_one_dep(
     storage: &StorageManager,
     fetcher: &ArchiveFetcher,
     registry_set: Option<&crate::registry::RegistrySet>,
@@ -711,10 +715,7 @@ pub(super) async fn install_one_dep(
 
 /// Fetch a remote package and copy it into the global CAS. Returns the
 /// installed package alongside its tree hash (the hpm.lock checksum).
-///
-/// `pub(crate)` so `hpm global` installs go through the identical
-/// fetch-and-CAS path as project installs rather than reimplementing it.
-pub(crate) async fn fetch_and_install_pkg(
+pub(super) async fn fetch_and_install_pkg(
     storage: &StorageManager,
     fetcher: &ArchiveFetcher,
     name: &str,

@@ -9,6 +9,10 @@
 //! hpm global remove studio/utility-nodes --houdini 21.0
 //! ```
 //!
+//! `add` also installs the packages the package requires, each with its own
+//! manifest; `remove` takes those away again once nothing installed globally
+//! requires them, and refuses to remove a package another one requires.
+//!
 //! Unlike a project install, the target directory is not hpm's. Nothing here
 //! scans Houdini's packages directory to decide what to delete — removal is
 //! driven off the ledger and touches only files hpm recorded writing.
@@ -50,7 +54,7 @@ pub async fn add_package(
     let fetcher = ArchiveFetcher::for_storage(&config.storage)?;
     let registries = RegistrySet::from_config(config)?;
 
-    let installed = global::add(
+    let added = global::add(
         config,
         &storage,
         &fetcher,
@@ -61,6 +65,7 @@ pub async fn add_package(
         registry,
     )
     .await?;
+    let installed = &added.package;
 
     console.success(format!(
         "Installed {} {} for Houdini {}",
@@ -72,6 +77,27 @@ pub async fn add_package(
         "  manifest: {}",
         style(installed.manifest_path.display()).dim()
     ));
+    for dep in &added.dependencies {
+        let how = match dep.previous_version.as_deref() {
+            None => "required".to_string(),
+            Some(previous) if previous == dep.install.version => {
+                "required; manifest restored".to_string()
+            }
+            Some(previous) => format!("required; was {previous}"),
+        };
+        console.status(format!(
+            "  also installed {} {} ({how})",
+            style(&dep.install.package).cyan(),
+            dep.install.version,
+        ));
+    }
+    for gone in &added.removed {
+        console.status(format!(
+            "  removed {} {}: no global install requires it any more",
+            style(&gone.package).cyan(),
+            gone.version,
+        ));
+    }
     console.status(format!(
         "  loads in every Houdini {} session; no project needed",
         version
@@ -114,8 +140,21 @@ pub async fn list_packages(
     console.stdout("");
 
     for install in &installs {
+        // A package nobody asked for by name says what it is there for.
+        let why = if install.explicit {
+            String::new()
+        } else {
+            format!(
+                " {}",
+                style(format!(
+                    "(dependency of {})",
+                    install.required_by.join(", ")
+                ))
+                .dim()
+            )
+        };
         console.stdout(format!(
-            "  {} {} {}",
+            "  {} {} {}{why}",
             style("*").dim(),
             style(&install.package).cyan().bold(),
             style(&install.version).dim()
@@ -148,7 +187,7 @@ pub async fn remove_package(
 ) -> Result<()> {
     let package = parse_package(name)?;
 
-    let manifest_path = global::remove(&config.storage.home_dir, version, &package)?;
+    let removed = global::remove(&config.storage.home_dir, version, &package)?;
 
     console.success(format!(
         "Removed {} from Houdini {}",
@@ -157,8 +196,15 @@ pub async fn remove_package(
     ));
     console.status(format!(
         "  deleted: {}",
-        style(manifest_path.display()).dim()
+        style(removed.manifest_path.display()).dim()
     ));
+    for dep in &removed.dependencies {
+        console.status(format!(
+            "  also removed {} {}: nothing installed globally requires it any more",
+            style(&dep.package).cyan(),
+            dep.version,
+        ));
+    }
     console.status(format!(
         "  {}",
         style("package files remain in the store; run `hpm clean` to reclaim space").dim()

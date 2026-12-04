@@ -55,8 +55,9 @@ shows the files.
 
 `hpm global add` skips the project. It writes the package file into
 Houdini's own preferences directory, so the package loads in every session
-of one Houdini version. Use it for personal tools; use projects for
-anything a team must reproduce.
+of one Houdini version, and does the same for each package it requires.
+Use it for personal tools; use projects for anything a team must
+reproduce.
 
 ## Registry
 

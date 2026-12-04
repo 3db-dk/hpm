@@ -408,6 +408,8 @@ project-dep = { url = "https://example.com/p.zip", version = "1.0.0" }
             registry: None,
             manifest_file: "hpm-studio.global-tool.json".to_string(),
             install_path: global_dir.clone(),
+            explicit: true,
+            required_by: Default::default(),
         },
     );
     ledger

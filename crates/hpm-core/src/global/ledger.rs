@@ -11,10 +11,16 @@
 //! directory scan: `list` reads it, `remove` deletes exactly the manifest it
 //! names, and `hpm clean` treats its entries as GC roots so the store bytes
 //! behind a global install are not collected as unreferenced.
+//!
+//! Each entry also says why it is there: asked for by name
+//! ([`GlobalEntry::explicit`]), or installed because other global installs
+//! require it ([`GlobalEntry::required_by`]). `remove` uses that to refuse
+//! removing a package another one still needs, and to take away the
+//! packages only the removed one needed.
 
 use hpm_package::{IoOp, PackagePath, atomic_write};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -52,6 +58,21 @@ pub struct GlobalEntry {
     /// Informational: `hpm clean` protects the install by its package and
     /// `version`, not by this path.
     pub install_path: PathBuf,
+    /// Whether `hpm global add` named this package, rather than installing
+    /// it because other global installs require it. A ledger written before
+    /// this field existed (hpm 0.46 and older) installed nothing it was not
+    /// asked for, so an entry without it reads as asked for.
+    #[serde(default = "asked_for")]
+    pub explicit: bool,
+    /// The global installs for this Houdini version whose installed versions
+    /// require this package, by scoped name. Empty when none do.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_by: BTreeSet<PackagePath>,
+}
+
+/// The default of [`GlobalEntry::explicit`] for an entry that does not say.
+fn asked_for() -> bool {
+    true
 }
 
 /// Contents of one `~/.hpm/global/houdini-<X.Y>.json`.
@@ -108,6 +129,11 @@ impl Ledger {
 
     pub fn remove(&mut self, package: &PackagePath) -> Option<GlobalEntry> {
         self.packages.remove(package)
+    }
+
+    /// The entry for `package`, if it is installed.
+    pub fn get(&self, package: &PackagePath) -> Option<&GlobalEntry> {
+        self.packages.get(package)
     }
 
     /// Entries as `(package, entry)` pairs.
@@ -171,6 +197,8 @@ mod tests {
             registry: None,
             manifest_file: file.to_string(),
             install_path: PathBuf::from("/store").join(file),
+            explicit: true,
+            required_by: BTreeSet::new(),
         }
     }
 
@@ -355,13 +383,25 @@ mod tests {
             /// scoped `creator/slug` strings ledgers already on disk use.
             #[test]
             fn ledger_round_trips_with_scoped_string_keys(
-                installs in prop::collection::vec((package(), "[0-9]\\.[0-9]\\.[0-9]"), 0..6)
+                installs in prop::collection::vec(
+                    (
+                        package(),
+                        "[0-9]\\.[0-9]\\.[0-9]",
+                        any::<bool>(),
+                        prop::collection::btree_set(package(), 0..3),
+                    ),
+                    0..6,
+                )
             ) {
                 let tmp = TempDir::new().unwrap();
                 let path = tmp.path().join("global").join("houdini-21.0.json");
                 let mut ledger = Ledger::default();
-                for (package, version) in &installs {
-                    ledger.insert(package, entry(version, &format!("hpm-{}.json", package.file_stem())));
+                for (package, version, explicit, required_by) in &installs {
+                    ledger.insert(package, GlobalEntry {
+                        explicit: *explicit,
+                        required_by: required_by.clone(),
+                        ..entry(version, &format!("hpm-{}.json", package.file_stem()))
+                    });
                 }
                 ledger.save(&path).unwrap();
 
@@ -372,6 +412,51 @@ mod tests {
                 let keys: Vec<&str> = json["packages"].as_object().unwrap().keys().map(String::as_str).collect();
                 let expected: Vec<String> = ledger.iter().map(|(k, _)| k.to_string()).collect();
                 prop_assert_eq!(keys, expected);
+            }
+
+            /// A ledger an older hpm wrote, whose entries say nothing about
+            /// why they are installed, loads with every entry asked for and
+            /// required by nothing: before hpm installed a global package's
+            /// requirements, every entry was one the user named. Fields a
+            /// newer hpm may add are ignored rather than refused.
+            #[test]
+            fn an_old_ledger_loads_with_every_entry_asked_for(
+                installs in prop::collection::btree_map(
+                    package(),
+                    ("[0-9]\\.[0-9]\\.[0-9]", prop::option::of("[a-z]{1,6}"), any::<bool>()),
+                    0..6,
+                )
+            ) {
+                let tmp = TempDir::new().unwrap();
+                let path = tmp.path().join("houdini-21.0.json");
+                let packages: serde_json::Map<String, serde_json::Value> = installs
+                    .iter()
+                    .map(|(package, (version, registry, newer_field))| {
+                        let mut e = serde_json::json!({
+                            "version": version,
+                            "manifest_file": format!("hpm-{}.json", package.file_stem()),
+                            "install_path": format!("/store/{}@{version}", package.slug()),
+                        });
+                        if let Some(registry) = registry {
+                            e["registry"] = registry.clone().into();
+                        }
+                        if *newer_field {
+                            e["field_from_a_newer_hpm"] = serde_json::json!({ "x": 1 });
+                        }
+                        (package.to_string(), e)
+                    })
+                    .collect();
+                std::fs::write(&path, serde_json::json!({ "packages": packages }).to_string()).unwrap();
+
+                let loaded = Ledger::load(&path).unwrap();
+                prop_assert_eq!(loaded.packages.len(), installs.len());
+                for (package, (version, registry, _)) in &installs {
+                    let entry = loaded.get(package).unwrap();
+                    prop_assert!(entry.explicit, "{} must read as asked for", package);
+                    prop_assert!(entry.required_by.is_empty());
+                    prop_assert_eq!(&entry.version, version);
+                    prop_assert_eq!(&entry.registry, registry);
+                }
             }
         }
     }

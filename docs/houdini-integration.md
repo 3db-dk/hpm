@@ -66,14 +66,17 @@ HOUDINI_PACKAGE_PATH="$PWD/.hpm/packages" HOUDINI_PACKAGE_VERBOSE=1 hconfig
 
 ## Project installs and global installs
 
-The two differ only in where the package file lands and what may be deleted
-around it:
+Both install the packages a package requires, each with its own package
+file, and choose their versions the same way. They differ in where the files
+land, what decides the set of packages, and what may be deleted around them:
 
 | | `hpm install` (project) | [`hpm global add`](cli.md#hpm-global) |
 |---|---|---|
 | Package file location | `<project>/.hpm/packages/` | Houdini's user preferences `packages/` |
 | Loaded when | Houdini is pointed at the project via `HOUDINI_PACKAGE_PATH` | Every session of that Houdini version |
 | Version scoping | `enable` expression only | `enable` plus a per-version directory |
+| What decides the set | The project's `hpm.toml`, and `hpm.lock` while it fits | Every package added globally for that Houdini version, at the versions installed; one moves only when a new package requires a newer version |
+| A required package nothing requires any more | Left out by the next sync | Removed with the package that required it |
 | Reproducible via `hpm.lock` | Yes | No. Global installs are user state, not project state |
 | Unrecognized files in the target directory | Removed; hpm owns that directory | Left alone; hpm owns only files it recorded |
 

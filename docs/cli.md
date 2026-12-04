@@ -560,6 +560,24 @@ hpm global remove <PACKAGE> --houdini <X.Y>
 to the highest non-yanked version. Resolution goes through the configured
 registries exactly like `hpm add`, including the `--registry` pin.
 
+`hpm global add` also installs the packages the package requires, and what
+those require, each as a global install of its own with its own manifest.
+Versions are chosen as `hpm install` chooses a project's, together with
+everything already installed globally for that Houdini version:
+
+- A required package already installed at a version that meets the
+  requirement is kept at that version.
+- One installed at a version that does not meet it moves to the newest
+  version that does, provided every other global install's requirements
+  still hold. Only the packages that have to move do; none moves to an
+  older version.
+- When no set of versions fits, the add fails before anything is written,
+  and the error says which requirement cannot be met.
+
+The package named gets its newest version for which such a set fits. When
+that version no longer requires a package installed only for its previous
+version, the add removes that package.
+
 `--houdini <X.Y>` is required and is not guessed. hpm does not discover
 Houdini installations, and the preferences directory is per-version, so a
 default would risk writing where your Houdini never looks. A full build
@@ -583,16 +601,32 @@ directory to decide what to delete. Every removal is driven off the ledger at
 `~/.hpm/global/houdini-<X.Y>.json` and touches only files hpm recorded
 writing. Files you put there by hand are left alone.
 
-A package whose `[compat].houdini` does not include the target version is
-rejected before anything is written. Installing it anyway would emit a
-manifest whose `enable` expression is false, and Houdini would ignore it in
-silence.
+Versions the registry marks as not supporting the target Houdini are passed
+over. A package of the set whose own `[compat].houdini` does not include the
+target version fails the whole add before anything is written. Installing it
+anyway would emit a manifest whose `enable` expression is false, and Houdini
+would ignore it in silence.
 
-`hpm global remove` deletes the manifest but leaves the package in the store,
+`hpm global list` shows each package with its version. A package installed
+only because others require it is marked with them, as in
+`(dependency of acme/rock-tools)`.
+
+`hpm global remove` refuses to remove a package another global install
+requires, and names the packages that require it; remove those first. When
+it removes a package, it also removes the packages that were installed only
+because something required them and that nothing installed globally requires
+any more. A package added by name stays until it is removed by name, even
+while others require it, and a package installed for another one counts as
+added by name once you add it yourself. A ledger written by an earlier hpm
+does not say which packages were added by name, so every package in it
+counts as added by name.
+
+`hpm global remove` deletes manifests but leaves the packages in the store,
 matching `hpm remove`. Run `hpm clean` to reclaim the space.
 
 There is no `hpm global update` yet: with no manifest to rewrite, updating is
-`hpm global add` at the new version, which replaces the entry in place.
+`hpm global add` at the new version, which replaces the entry in place and
+moves the packages it requires as described above.
 
 **Examples**
 
