@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.47.1] - 2026-12-04
+
+### Security
+
+- curve25519-dalek 5.1.0, for RUSTSEC-2026-0620 (a scalar multiplication
+  bug in its AVX-512 backend), and pin-project-lite 0.2.19 (0.2.17 was
+  yanked). 0.47.0 was tagged but never published: this check stopped its
+  release.
+
 ## [0.47.0] - 2026-12-04
 
 ### Fixed
