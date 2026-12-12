@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Download progress for applications that embed hpm.
+  `ProjectManager::with_download_progress` (and
+  `ArchiveFetcher::with_progress`) take a callback that is told, for each
+  package archive a sync downloads, the package, the bytes received so far
+  and the archive's size when the server sends one. Packages already
+  installed or in the download cache report nothing.
+
 ## [0.47.1] - 2026-12-04
 
 ### Security

@@ -106,6 +106,19 @@ impl ProjectManager {
         Ok(manager)
     }
 
+    /// This manager, reporting the progress of every package archive it
+    /// downloads while syncing or installing (see
+    /// [`crate::archive_fetcher::ProgressFn`]).
+    ///
+    /// Packages download in parallel, so `progress` is called from several
+    /// tasks at once, with reports for different packages interleaved; tell
+    /// them apart by [`crate::archive_fetcher::DownloadProgress::package`].
+    /// Packages already in the store or the download cache report nothing.
+    pub fn with_download_progress(mut self, progress: crate::archive_fetcher::ProgressFn) -> Self {
+        self.fetcher = self.fetcher.with_progress(progress);
+        self
+    }
+
     fn ensure_directories(&self) -> Result<(), ProjectError> {
         // ProjectPaths::ensure_directories does mkdir -p on the well-known
         // dirs; bubble io::Error along with the project root so the failure

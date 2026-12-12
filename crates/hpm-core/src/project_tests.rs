@@ -2249,6 +2249,95 @@ async fn parallel_downloads_bounds_concurrent_installs() {
     }
 }
 
+/// A manager built with a download-progress callback reports each package a
+/// sync downloads, by the name the project depends on it under, ending on a
+/// report of every byte; a second sync, with everything installed, reports
+/// nothing.
+#[tokio::test]
+async fn sync_reports_download_progress() {
+    use crate::archive_fetcher::DownloadProgress;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp_dir = TempDir::new().unwrap();
+    let pkg = temp_dir.path().join("src");
+    std::fs::create_dir_all(pkg.join("otls")).unwrap();
+    std::fs::write(pkg.join("otls/a.hda"), "tool").unwrap();
+    std::fs::write(
+        pkg.join("hpm.toml"),
+        "[package]\npath = \"acme/tool\"\nname = \"tool\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    let srv = temp_dir.path().join("srv");
+    crate::packer::pack(
+        &pkg,
+        "tool",
+        "1.0.0",
+        &srv,
+        None,
+        None,
+        &hpm_package::StageConfig::default(),
+        crate::packer::ArchiveLayout::default(),
+    )
+    .unwrap();
+    let body = std::fs::read(srv.join("tool-1.0.0.zip")).unwrap();
+    let size = body.len() as u64;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = socket.read(&mut buf).await;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(head.as_bytes()).await;
+        let _ = socket.write_all(&body).await;
+        let _ = socket.shutdown().await;
+    });
+
+    let root = temp_dir.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("hpm.toml"),
+        format!(
+            "[package]\npath = \"acme/app\"\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"acme/tool\" = {{ url = \"{base}/tool-1.0.0.zip\", version = \"1.0.0\" }}\n"
+        ),
+    )
+    .unwrap();
+    let (config, storage) = test_setup(temp_dir.path());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<DownloadProgress>::new()));
+    let sink = seen.clone();
+    let manager = ProjectManager::new(root, storage, config)
+        .unwrap()
+        .with_download_progress(Arc::new(move |p: &DownloadProgress| {
+            sink.lock().unwrap().push(p.clone());
+        }));
+
+    manager.sync_dependencies().await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty(), "the sync reported no progress");
+        assert!(seen.iter().all(|p| p.package == "acme/tool"), "{seen:?}");
+        assert_eq!(
+            seen.last().unwrap(),
+            &DownloadProgress {
+                package: "acme/tool".into(),
+                downloaded: size,
+                total: Some(size),
+            }
+        );
+    }
+
+    seen.lock().unwrap().clear();
+    manager.sync_dependencies().await.unwrap();
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "an installed package downloaded again"
+    );
+}
+
 /// A project's `hpm.lock` records each package's tree checksum; a sync
 /// installs exactly the bytes the lock recorded.
 mod lock_enforcement {
