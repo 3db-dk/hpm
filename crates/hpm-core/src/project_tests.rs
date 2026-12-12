@@ -2338,6 +2338,146 @@ async fn sync_reports_download_progress() {
     );
 }
 
+/// Packages a sync downloads in parallel report under their own names,
+/// however their reports interleave: each package's byte count only grows,
+/// carries its own archive's size and ends on every byte of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_downloads_report_progress_per_package() {
+    use crate::archive_fetcher::DownloadProgress;
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp_dir = TempDir::new().unwrap();
+    let srv = temp_dir.path().join("srv");
+    let mut sizes = BTreeMap::new();
+    for i in 0..3u32 {
+        let pkg = temp_dir.path().join(format!("src{i}"));
+        std::fs::create_dir_all(pkg.join("otls")).unwrap();
+        // Incompressible bytes of a different length per package, so each
+        // archive has its own size and a report under the wrong name shows.
+        let mut state = 0x9e37_79b9u32 ^ (i + 1);
+        let noise: Vec<u8> = (0..32 * 1024 * (i + 1))
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        std::fs::write(pkg.join("otls/a.hda"), noise).unwrap();
+        std::fs::write(
+            pkg.join("hpm.toml"),
+            format!("[package]\npath = \"acme/p{i}\"\nname = \"p{i}\"\nversion = \"1.0.0\"\n"),
+        )
+        .unwrap();
+        crate::packer::pack(
+            &pkg,
+            &format!("p{i}"),
+            "1.0.0",
+            &srv,
+            None,
+            None,
+            &hpm_package::StageConfig::default(),
+            crate::packer::ArchiveLayout::default(),
+        )
+        .unwrap();
+        let size = std::fs::metadata(srv.join(format!("p{i}-1.0.0.zip")))
+            .unwrap()
+            .len();
+        sizes.insert(format!("acme/p{i}"), size);
+    }
+
+    // Every body is sent in two halves with a pause between, so the
+    // downloads overlap and their reports interleave.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    {
+        let srv = srv.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let srv = srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let file = request
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .trim_start_matches('/')
+                        .to_string();
+                    let body = std::fs::read(srv.join(&file)).unwrap_or_default();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let (first, rest) = body.split_at(body.len() / 2);
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(first).await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let _ = socket.write_all(rest).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+    }
+
+    let root = temp_dir.path().join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let deps: String = (0..3)
+        .map(|i| {
+            format!("\"acme/p{i}\" = {{ url = \"{base}/p{i}-1.0.0.zip\", version = \"1.0.0\" }}\n")
+        })
+        .collect();
+    std::fs::write(
+        root.join("hpm.toml"),
+        format!(
+            "[package]\npath = \"acme/app\"\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n{deps}"
+        ),
+    )
+    .unwrap();
+    let (config, storage) = test_setup(temp_dir.path());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<DownloadProgress>::new()));
+    let sink = seen.clone();
+    let outcomes = ProjectManager::new(root, storage, config)
+        .unwrap()
+        .with_download_progress(Arc::new(move |p: &DownloadProgress| {
+            sink.lock().unwrap().push(p.clone());
+        }))
+        .sync_dependencies()
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 3);
+
+    let mut by_package: BTreeMap<String, Vec<DownloadProgress>> = BTreeMap::new();
+    for report in seen.lock().unwrap().iter() {
+        by_package
+            .entry(report.package.clone())
+            .or_default()
+            .push(report.clone());
+    }
+    assert_eq!(
+        by_package.keys().collect::<Vec<_>>(),
+        sizes.keys().collect::<Vec<_>>()
+    );
+    for (name, reports) in &by_package {
+        let size = sizes[name];
+        assert!(
+            reports
+                .windows(2)
+                .all(|w| w[0].downloaded <= w[1].downloaded),
+            "{name} went backwards: {reports:?}"
+        );
+        assert!(
+            reports.iter().all(|p| p.total == Some(size)),
+            "{name} reported another size than its own {size}: {reports:?}"
+        );
+        assert_eq!(reports.last().unwrap().downloaded, size, "{name}");
+    }
+}
+
 /// A project's `hpm.lock` records each package's tree checksum; a sync
 /// installs exactly the bytes the lock recorded.
 mod lock_enforcement {

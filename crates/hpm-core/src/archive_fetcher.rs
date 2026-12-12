@@ -980,6 +980,40 @@ mod tests {
         assert!(format!("{fetcher:?}").contains("progress: true"));
     }
 
+    /// A request the server refuses never starts a download, so it reports
+    /// nothing: no "0 bytes of N" for an archive that will never arrive.
+    #[tokio::test]
+    async fn a_refused_download_reports_no_progress() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let temp = TempDir::new().unwrap();
+        let (fetcher, seen) = recording_fetcher(&temp);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/pkg.zip", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut discard = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut discard).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        });
+
+        let err = fetcher
+            .download_archive(&url, "pkg-1.0.0", "pkg")
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, FetchError::DownloadFailed { status: 404, .. }),
+            "{err:?}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
     /// A matching checksum extracts normally.
     #[tokio::test]
     async fn test_fetch_accepts_matching_checksum() {
