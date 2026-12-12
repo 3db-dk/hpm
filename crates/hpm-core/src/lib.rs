@@ -129,7 +129,7 @@ pub use houdini_prefs::{HoudiniPrefsError, HoudiniVersion, user_packages_dir, us
 // shouldn't touch this" and "library callers want to script their own
 // install/pack flow" isn't sharp; if a downstream consumer needs them,
 // they should be reachable from the top-level alias.
-pub use archive_fetcher::{ArchiveFetcher, FetchError, FetchResult};
+pub use archive_fetcher::{ArchiveFetcher, DownloadProgress, FetchError, FetchResult, ProgressFn};
 pub use asset_index::{AssetIndex, AssetIndexError, collect_assets};
 pub use fetch_manifest::{FetchManifestError, fetch_manifest};
 pub use package_source::{PackageSource, PackageSourceError};

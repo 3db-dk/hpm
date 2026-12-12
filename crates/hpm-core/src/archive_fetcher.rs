@@ -5,6 +5,7 @@
 
 use crate::package_source::{PackageSource, PackageSourceError};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
@@ -96,11 +97,34 @@ pub struct FetchResult {
     pub from_cache: bool,
 }
 
+/// How far one package's archive download has got, as reported to a
+/// [`ProgressFn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadProgress {
+    /// The package being downloaded, as the dependency names it.
+    pub package: String,
+    /// Bytes of the archive received so far.
+    pub downloaded: u64,
+    /// The archive's size, when the server sent one. The last report of a
+    /// download always carries it, as the number of bytes received.
+    pub total: Option<u64>,
+}
+
+/// A callback that receives [`DownloadProgress`] while archives download.
+///
+/// It is called after every chunk of the body arrives and once more when
+/// the download completes. Packages download in parallel, so the callback
+/// is called from several tasks at once and reports for different
+/// packages interleave. Keep it quick: the download waits while it runs.
+/// An archive already in the download cache is not downloaded and reports
+/// nothing.
+pub type ProgressFn = Arc<dyn Fn(&DownloadProgress) + Send + Sync>;
+
 /// Fetches and extracts packages from Git archives or local paths.
 ///
 /// This struct is cheaply cloneable and can be shared across async tasks
 /// for parallel package fetching.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ArchiveFetcher {
     /// HTTP client for downloading archives (internally Arc-ed by reqwest)
     http_client: reqwest::Client,
@@ -109,6 +133,18 @@ pub struct ArchiveFetcher {
     /// Directory downloads are extracted into before they are copied into
     /// the store
     staging_dir: PathBuf,
+    /// Told how far each archive download has got, when set
+    progress: Option<ProgressFn>,
+}
+
+impl std::fmt::Debug for ArchiveFetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveFetcher")
+            .field("cache_dir", &self.cache_dir)
+            .field("staging_dir", &self.staging_dir)
+            .field("progress", &self.progress.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ArchiveFetcher {
@@ -135,7 +171,15 @@ impl ArchiveFetcher {
             http_client,
             cache_dir,
             staging_dir,
+            progress: None,
         })
+    }
+
+    /// This fetcher, reporting the progress of every archive it downloads
+    /// to `progress` (see [`ProgressFn`]). Clones of it report too.
+    pub fn with_progress(mut self, progress: ProgressFn) -> Self {
+        self.progress = Some(progress);
+        self
     }
 
     /// Fetch `source` and copy it into the store, then remove the extracted
@@ -237,7 +281,8 @@ impl ArchiveFetcher {
 
         info!("Downloading package from {}", url);
 
-        let (archive_path, from_cache) = self.download_archive(url, &cache_key).await?;
+        let (archive_path, from_cache) =
+            self.download_archive(url, &cache_key, package_name).await?;
 
         // Verify the archive bytes against the registry checksum before
         // anything is extracted. A corrupt or tampered cached archive is
@@ -325,6 +370,7 @@ impl ArchiveFetcher {
         &self,
         url: &str,
         cache_key: &str,
+        package_name: &str,
     ) -> Result<(PathBuf, bool), FetchError> {
         let archive_path = self.cache_dir.join(cache_key);
 
@@ -355,12 +401,24 @@ impl ArchiveFetcher {
         let mut file = tokio::fs::File::create(&partial_path)
             .await
             .map_err(FetchError::WriteError)?;
+        let total = response.content_length();
+        let report = |downloaded: u64, total: Option<u64>| {
+            if let Some(progress) = &self.progress {
+                progress(&DownloadProgress {
+                    package: package_name.to_string(),
+                    downloaded,
+                    total,
+                });
+            }
+        };
         let mut downloaded: u64 = 0;
+        report(downloaded, total);
         while let Some(chunk) = response.chunk().await? {
             downloaded += chunk.len() as u64;
             file.write_all(&chunk)
                 .await
                 .map_err(FetchError::WriteError)?;
+            report(downloaded, total);
         }
         // `write_all` alone doesn't get the bytes to disk — flush drains
         // tokio's buffer into the OS and `sync_all` makes the file durable
@@ -368,6 +426,7 @@ impl ArchiveFetcher {
         file.flush().await.map_err(FetchError::WriteError)?;
         file.sync_all().await.map_err(FetchError::WriteError)?;
         drop(file);
+        report(downloaded, Some(downloaded));
 
         if let Err(e) = tokio::fs::rename(&partial_path, &archive_path).await {
             let concurrent = tokio::fs::try_exists(&archive_path).await.unwrap_or(false);
@@ -642,6 +701,13 @@ mod tests {
     /// the URL. Hand-rolled rather than pulling in a mock-server dependency —
     /// the download path only needs a status line, a length, and the bytes.
     async fn serve_once(body: Vec<u8>) -> String {
+        serve_once_with(body, true).await
+    }
+
+    /// [`serve_once`], sending a `Content-Length` header only when
+    /// `send_length` is set; without one the body ends when the connection
+    /// closes.
+    async fn serve_once_with(body: Vec<u8>, send_length: bool) -> String {
         use tokio::io::AsyncWriteExt as _;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -652,10 +718,12 @@ mod tests {
             // a closed pipe while we reply.
             let mut discard = [0u8; 1024];
             let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut discard).await;
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
+            let length = if send_length {
+                format!("Content-Length: {}\r\n", body.len())
+            } else {
+                String::new()
+            };
+            let header = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n");
             socket.write_all(header.as_bytes()).await.unwrap();
             socket.write_all(&body).await.unwrap();
             socket.shutdown().await.unwrap();
@@ -680,7 +748,10 @@ mod tests {
         let bytes = make_test_zip();
         let url = serve_once(bytes.clone()).await;
 
-        let (path, from_cache) = fetcher.download_archive(&url, "pkg-1.0.0").await.unwrap();
+        let (path, from_cache) = fetcher
+            .download_archive(&url, "pkg-1.0.0", "pkg")
+            .await
+            .unwrap();
         assert!(!from_cache);
 
         assert_eq!(
@@ -762,6 +833,185 @@ mod tests {
             std::fs::read(result.package_path.join("data.bin")).unwrap(),
             payload
         );
+    }
+
+    /// A fetcher reporting every [`DownloadProgress`] it is given into the
+    /// returned list.
+    fn recording_fetcher(
+        temp: &TempDir,
+    ) -> (ArchiveFetcher, Arc<std::sync::Mutex<Vec<DownloadProgress>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let fetcher = ArchiveFetcher::new(temp.path().join("cache"), temp.path().join("packages"))
+            .unwrap()
+            .with_progress(Arc::new(move |p: &DownloadProgress| {
+                sink.lock().unwrap().push(p.clone());
+            }));
+        (fetcher, seen)
+    }
+
+    /// A 1 MiB zip of incompressible bytes, so its download takes several
+    /// chunks.
+    fn make_large_zip() -> Vec<u8> {
+        let mut state: u32 = 0x2545_f491;
+        let payload: Vec<u8> = (0..1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("pkg-1.0/hpm.toml", stored).unwrap();
+            zip.write_all(b"[package]\n").unwrap();
+            zip.start_file("pkg-1.0/data.bin", stored).unwrap();
+            zip.write_all(&payload).unwrap();
+            zip.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    /// A download reports its package, a byte count that only grows and
+    /// the archive's size, and ends on a report of every byte.
+    #[tokio::test]
+    async fn a_download_reports_its_progress() {
+        let temp = TempDir::new().unwrap();
+        let (fetcher, seen) = recording_fetcher(&temp);
+        let bytes = make_large_zip();
+        let size = bytes.len() as u64;
+        let digest = sha256_hex(&bytes);
+        let url = serve_once(bytes).await;
+
+        fetcher
+            .fetch_direct_url(&url, "1.0.0", "acme/big", Some(&digest))
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() > 2, "expected several reports, got {seen:?}");
+        assert!(seen.iter().all(|p| p.package == "acme/big"));
+        assert!(seen.iter().all(|p| p.total == Some(size)));
+        assert_eq!(seen[0].downloaded, 0, "the first report opens the download");
+        assert!(
+            seen.windows(2).all(|w| w[0].downloaded <= w[1].downloaded),
+            "downloaded went backwards: {seen:?}"
+        );
+        assert!(seen.iter().all(|p| p.downloaded <= size));
+        assert_eq!(
+            seen.last().unwrap(),
+            &DownloadProgress {
+                package: "acme/big".into(),
+                downloaded: size,
+                total: Some(size),
+            }
+        );
+    }
+
+    /// Without a `Content-Length` the size is unknown until the download
+    /// ends; the last report then carries the bytes received as the total.
+    #[tokio::test]
+    async fn a_download_without_a_length_reports_no_total_until_done() {
+        let temp = TempDir::new().unwrap();
+        let (fetcher, seen) = recording_fetcher(&temp);
+        let bytes = make_large_zip();
+        let size = bytes.len() as u64;
+        let url = serve_once_with(bytes, false).await;
+
+        fetcher
+            .download_archive(&url, "pkg-1.0.0", "pkg")
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap();
+        let (last, before) = seen.split_last().unwrap();
+        assert!(!before.is_empty());
+        assert!(
+            before.iter().all(|p| p.total.is_none()),
+            "a total was invented: {seen:?}"
+        );
+        assert_eq!(last.downloaded, size);
+        assert_eq!(last.total, Some(size));
+    }
+
+    /// An archive already in the download cache is not downloaded, so it
+    /// reports nothing.
+    #[tokio::test]
+    async fn a_cached_archive_reports_no_progress() {
+        let temp = TempDir::new().unwrap();
+        let (fetcher, seen) = recording_fetcher(&temp);
+        let bytes = make_test_zip();
+        std::fs::write(temp.path().join("cache").join("pkg-1.0.0"), &bytes).unwrap();
+
+        let result = fetcher
+            .fetch_direct_url(
+                "https://example.invalid/pkg.zip",
+                "1.0.0",
+                "pkg",
+                Some(&sha256_hex(&bytes)),
+            )
+            .await
+            .unwrap();
+
+        assert!(result.from_cache);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// Clones of a fetcher report to the same callback: a sync clones its
+    /// fetcher into every parallel install.
+    #[tokio::test]
+    async fn a_cloned_fetcher_reports_too() {
+        let temp = TempDir::new().unwrap();
+        let (fetcher, seen) = recording_fetcher(&temp);
+        let clone = fetcher.clone();
+        let url = serve_once(make_test_zip()).await;
+
+        clone
+            .download_archive(&url, "pkg-1.0.0", "pkg")
+            .await
+            .unwrap();
+
+        assert!(!seen.lock().unwrap().is_empty());
+        assert!(format!("{fetcher:?}").contains("progress: true"));
+    }
+
+    /// A request the server refuses never starts a download, so it reports
+    /// nothing: no "0 bytes of N" for an archive that will never arrive.
+    #[tokio::test]
+    async fn a_refused_download_reports_no_progress() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let temp = TempDir::new().unwrap();
+        let (fetcher, seen) = recording_fetcher(&temp);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/pkg.zip", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut discard = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut discard).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        });
+
+        let err = fetcher
+            .download_archive(&url, "pkg-1.0.0", "pkg")
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, FetchError::DownloadFailed { status: 404, .. }),
+            "{err:?}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     /// A matching checksum extracts normally.
