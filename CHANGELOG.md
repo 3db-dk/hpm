@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.48.1] - 2026-12-13
+
+### Security
+
+- `serde_json` 1.0.157 (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`,
+  `RUSTSEC-2026-0659`) and `serde` / `serde_core` / `serde_derive` 1.0.230
+  (1.0.229 was yanked). 0.48.0 was tagged but never published: the
+  `cargo-deny` check stopped its release.
+
 ## [0.48.0] - 2026-12-13
 
 ### Added
