@@ -7,8 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-17
+
 ### Added
 
+- Experimental: `hpm pack --solid` (hidden flag) also writes a solid
+  `.tar.zst` next to the zip, and hpm can install it.
 - A registry entry may offer the same build as a smaller archive in an
   `alt` list (for example a solid `.tar.zst`). hpm downloads the first one
   it can read instead of `dl`, and downloads `dl` when that fails; an

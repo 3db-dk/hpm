@@ -23,7 +23,9 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
-exceptions = []
+# zstd-sys builds the bundled zstd C library, which is BSD-3-Clause AND
+# BSD-2-Clause (its legacy decoders). Allowed for that crate alone.
+exceptions = [{ allow = ["BSD-2-Clause"], crate = "zstd-sys" }]
 
 [bans]
 multiple-versions = "warn"
