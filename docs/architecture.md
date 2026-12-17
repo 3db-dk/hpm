@@ -200,6 +200,14 @@ Windows and Linux is two entries differing in `dl`, `cksum` and `platform`.
 The trait deliberately exposes them all: `get_version` picks the host's with
 `select_build_for_host`, and it needs the full set to choose from.
 
+An entry may also carry `alt`: the same build as other archives (an
+`AltArchive` each, typically a smaller solid `.tar.zst`). They are not
+builds and never take part in that choice. `PackageSource::for_registry_entry`
+keeps the first one hpm can extract and verify as the source's `alternate`;
+`ArchiveFetcher::fetch` downloads it instead of `dl` (cached under
+`<download key>.alt`) and falls back to `dl` only when that download fails
+(`FetchError::is_download_failure`). The lock still records `dl`.
+
 `RegistrySet::get_versions` and `RegistrySet::search` are the *version* views
 on top of that. They collapse each `(name, version)`'s builds to a single
 entry — the host's build, then a universal one, then the first row — so a

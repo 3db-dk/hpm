@@ -79,6 +79,7 @@ pub fn registry_requirements(manifest: &PackageManifest) -> Vec<RegistryDep> {
 /// already installed), so its requirements need no registry.
 pub fn entry_of(name: &str, manifest: &PackageManifest) -> RegistryEntry {
     RegistryEntry {
+        alt: Vec::new(),
         name: name.to_string(),
         version: manifest.package.version.clone(),
         cksum: None,

@@ -105,8 +105,8 @@ pub use storage::{StorageError, StorageManager};
 // `ApiRegistry`/`GitRegistry` are only useful if you're building a custom
 // `RegistrySet`.
 pub use registry::{
-    ApiRegistry, GitRegistry, Registry, RegistryDep, RegistryEntry, RegistryError, RegistrySet,
-    SearchResults,
+    AltArchive, ApiRegistry, GitRegistry, Registry, RegistryDep, RegistryEntry, RegistryError,
+    RegistrySet, SearchResults,
 };
 
 // Lock file. `LockFile::load` / `LockFile::save` and `verify_checksums`
@@ -132,5 +132,5 @@ pub use houdini_prefs::{HoudiniPrefsError, HoudiniVersion, user_packages_dir, us
 pub use archive_fetcher::{ArchiveFetcher, DownloadProgress, FetchError, FetchResult, ProgressFn};
 pub use asset_index::{AssetIndex, AssetIndexError, collect_assets};
 pub use fetch_manifest::{FetchManifestError, fetch_manifest};
-pub use package_source::{PackageSource, PackageSourceError};
+pub use package_source::{AlternateSource, PackageSource, PackageSourceError};
 pub use packer::{PackError, PackResult};

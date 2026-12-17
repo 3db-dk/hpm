@@ -9,6 +9,7 @@ use async_trait::async_trait;
 /// is never reachable (a test that downloads fails loudly).
 pub(crate) fn entry(package: &str, version: &str, yanked: bool) -> RegistryEntry {
     RegistryEntry {
+        alt: Vec::new(),
         name: package.to_string(),
         version: version.to_string(),
         cksum: None,
@@ -42,6 +43,7 @@ impl FakeRegistry {
             packages
                 .iter()
                 .map(|(p, v)| RegistryEntry {
+                    alt: Vec::new(),
                     dl: format!("https://{name}/{p}-{v}.tar.gz"),
                     ..entry(p, v, false)
                 })

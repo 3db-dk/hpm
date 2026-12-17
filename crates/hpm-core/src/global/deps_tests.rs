@@ -55,6 +55,7 @@ impl Release {
 
     fn entry(&self) -> RegistryEntry {
         RegistryEntry {
+            alt: Vec::new(),
             deps: self
                 .deps
                 .iter()

@@ -36,6 +36,7 @@ Both registry types describe a published archive with the same JSON object:
 | `deps` | no | The version's registry dependencies, as `{ name, req }`. Read by clients that solve a whole project; `hpm install` ignores it. |
 | `description`, `author`, `created_at` | no | Shown in search results. |
 | `sig`, `kid` | no | Ed25519 signature and key id from `hpm pack --key`. Stored but not checked by hpm; see [Security](security.md#package-signing). |
+| `alt` | no | Other archives of this same build, each `{ fmt, dl, cksum, sig, kid, size }`; see [Alternate archives](#alternate-archives). |
 
 One entry is one archive. A version built for three platforms is three
 entries that differ in `dl`, `cksum` and `platform`. On install hpm takes
@@ -44,6 +45,37 @@ the entry for the host platform, else a universal one, else fails.
 The archive itself must contain an `hpm.toml` declaring the same `name` and
 `vers`; hpm refuses one that declares another package. `hpm pack` output
 always qualifies.
+
+### Alternate archives
+
+An entry can offer the same build in a smaller archive, such as a solid
+`.tar.zst` that compresses the whole tree as one stream:
+
+```json
+{
+  "name": "acme/rock-tools",
+  "vers": "1.2.0",
+  "dl": "https://packages.studio.example/rock-tools-1.2.0.zip",
+  "cksum": "sha256:...",
+  "alt": [{
+    "fmt": "tar.zst",
+    "dl": "https://packages.studio.example/rock-tools-1.2.0.tar.zst",
+    "cksum": "sha256:...",
+    "size": 115000000
+  }]
+}
+```
+
+- `fmt` is `tar.zst`, `tar.gz` or `zip`; hpm skips formats it cannot read.
+  `cksum` is the SHA-256 of *that* archive, and `size` its size in bytes.
+- hpm downloads the first alternate it can use instead of `dl`. It skips an
+  alternate without a checksum when `dl` has one.
+- If that download fails (an HTTP error or no connection), hpm downloads
+  `dl`. If the alternate arrives but does not match its checksum, the
+  install fails: that is a damaged or tampered file, not a missing one.
+- The alternate must hold exactly the tree `dl` holds. `hpm.lock` records
+  `dl` either way, so a lock stays installable by hpm versions that do not
+  read `alt`; those simply ignore the field and download `dl`.
 
 ## Git registry
 

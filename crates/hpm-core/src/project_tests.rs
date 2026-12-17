@@ -659,6 +659,76 @@ async fn install_one_dep_short_circuits_on_scoped_name() {
     assert!(outcome.source.is_none());
 }
 
+/// A registry build offering a solid `alt` archive installs from it, but the
+/// outcome the lock is written from still names the zip in `dl`: an hpm that
+/// ignores `alt` must be able to install that lock, and the tree checksum is
+/// the same for both archives.
+#[tokio::test]
+async fn install_from_an_alternate_archive_locks_the_zip() {
+    use crate::archive_fetcher::alt_tests::{pack_both, serve, tar_zst_alt};
+    use crate::registry::test_support::{FakeRegistry, entry};
+
+    let temp_dir = TempDir::new().unwrap();
+    let (_config, storage_manager) = test_setup(temp_dir.path());
+    let fetcher =
+        ArchiveFetcher::new(temp_dir.path().join("cache"), temp_dir.path().join("fetch")).unwrap();
+    let builds = pack_both(&temp_dir.path().join("build"));
+    let (base, log) = serve(std::collections::HashMap::from([
+        ("/tool-1.0.0.zip", (200, builds.zip.clone())),
+        ("/tool-1.0.0.tar.zst", (200, builds.zst.clone())),
+    ]))
+    .await;
+    let zip_url = format!("{base}/tool-1.0.0.zip");
+    let mut build = entry("acme/tool", "1.0.0", false);
+    build.dl = zip_url.clone();
+    build.cksum = Some(format!("sha256:{}", builds.zip_sha));
+    build.alt = vec![tar_zst_alt(
+        format!("{base}/tool-1.0.0.tar.zst"),
+        &builds.zst_sha,
+    )];
+    let mut registries = crate::registry::RegistrySet::new();
+    registries.add(Box::new(FakeRegistry::with_entries("studio", vec![build])));
+
+    let spec = hpm_package::DependencySpec::registry("1.0.0", None);
+    let outcome = install_one_dep(
+        &storage_manager,
+        &fetcher,
+        Some(&registries),
+        &[],
+        "acme/tool",
+        &spec,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(log.lock().unwrap().as_slice(), ["/tool-1.0.0.tar.zst"]);
+    assert_eq!(
+        outcome.source,
+        Some(crate::lock::LockedSource::url(&zip_url, "1.0.0"))
+    );
+    assert!(outcome.package.install_path.join("otls/a.hda").is_file());
+
+    // The checksum recorded from the solid archive verifies the zip's tree:
+    // a lock written here installs from the zip alone.
+    let zip_only = temp_dir.path().join("zip-only");
+    let (_, zip_storage) = test_setup(&zip_only);
+    let zip_fetcher = ArchiveFetcher::new(zip_only.join("cache"), zip_only.join("fetch")).unwrap();
+    let source = crate::package_source::PackageSource::url(&zip_url, "1.0.0")
+        .unwrap()
+        .with_registry_checksum(Some(&builds.zip_sha))
+        .unwrap();
+    zip_fetcher
+        .fetch_into_store::<ProjectError>(
+            &zip_storage,
+            &source,
+            "acme/tool",
+            outcome.checksum.as_deref(),
+        )
+        .await
+        .expect("the zip matches the checksum locked from the solid archive");
+}
+
 /// Regression: reusing an already-installed tree must repair a program that
 /// lost its executable bit in the archive.
 ///

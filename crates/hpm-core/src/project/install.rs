@@ -654,9 +654,11 @@ pub(crate) async fn install_one_dep(
                     version_req: version.clone(),
                     source: Box::new(source),
                 })?;
+            // The lock records the entry's primary `dl` even when the fetch
+            // downloads an `alt` archive: both hold the same tree, and an
+            // hpm that ignores `alt` must be able to install the lock.
             let url = entry.dl.clone();
-            let source = PackageSource::url(url.clone(), version)?
-                .with_registry_checksum(entry.cksum.as_deref())?;
+            let source = PackageSource::for_registry_entry(&entry, version)?;
             let (package, checksum) =
                 fetch_and_install_pkg(storage, fetcher, name, version, source, locked_checksum)
                     .await?;

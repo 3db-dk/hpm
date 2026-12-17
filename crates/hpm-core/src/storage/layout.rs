@@ -94,15 +94,26 @@ pub fn download_key(name: &str, version: &str) -> Result<String, InvalidCoordina
     Ok(format!("{}-{}", name.replace('/', "-"), version))
 }
 
+/// The cache name for a registry entry's alternate archive (its `alt`) of
+/// the download keyed `key`: `<key>.alt`. Kept apart from `<key>` so the two
+/// archives of one build, checksummed differently, never stand in for each
+/// other.
+pub fn alternate_download_key(key: &str) -> String {
+    format!("{key}.alt")
+}
+
 /// Whether the cache or staging entry `entry` belongs to the download with
 /// key `key`: the archive (`<key>`), an extracted or partial copy a fetch
 /// made under its own name (`<key>.<pid>-<seq>`, `<key>.<pid>-<seq>.part`),
-/// or the shared `<key>.part` older hpm versions used. A neighbour whose key
-/// merely starts with `key` (`tool-1.0.01`) does not match.
+/// or the shared `<key>.part` older hpm versions used; or any of those for
+/// the alternate archive (`<key>.alt`, `<key>.alt.<pid>-<seq>`, ...). A
+/// neighbour whose key merely starts with `key` (`tool-1.0.01`) does not
+/// match.
 pub fn is_download_of(entry: &str, key: &str) -> bool {
     let Some(rest) = entry.strip_prefix(key) else {
         return false;
     };
+    let rest = rest.strip_prefix(".alt").unwrap_or(rest);
     if rest.is_empty() || rest == ".part" {
         return true;
     }
@@ -347,6 +358,9 @@ mod tests {
             "studio-tool-1.0.0.part",
             "studio-tool-1.0.0.42-7",
             "studio-tool-1.0.0.42-7.part",
+            "studio-tool-1.0.0.alt",
+            "studio-tool-1.0.0.alt.42-7",
+            "studio-tool-1.0.0.alt.42-7.part",
         ] {
             assert!(is_download_of(yes, key), "{yes}");
         }
@@ -357,6 +371,8 @@ mod tests {
             "studio-tool-1.0.0.1-",
             "studio-tool-2.0.0",
             "studio-tool-1.0.0.42-7.tmp",
+            "studio-tool-1.0.0.altx",
+            "studio-tool-1.0.0.alt.alt",
         ] {
             assert!(!is_download_of(no, key), "{no}");
         }

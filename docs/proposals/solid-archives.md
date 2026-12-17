@@ -1,8 +1,8 @@
 # Proposal: solid `.tar.zst` release archives
 
-Status: prototype on branch `feat/solid-archive-tzst` (not released, not
-in `SUMMARY.md`). Nothing about registries or published packages changes
-until this is accepted.
+Status: `hpm pack --solid` is merged behind a hidden flag, and hpm reads
+`alt` and installs from it (see "Installing from `alt`" below). Not in
+`SUMMARY.md`. No registry serves `alt` yet.
 
 ## Why
 
@@ -106,11 +106,26 @@ Once every supported client reads `alt`, a registry may later serve the
 solid archive as the primary `dl` (with a zip as an `alt` for third-party
 tools), but that is a separate decision.
 
+## Installing from `alt`
+
+Written as designed above:
+
+- `RegistryEntry.alt` parses the field (`AltArchive`).
+  `PackageSource::for_registry_entry` keeps the first alternate whose `fmt`
+  the extractor reads (`tar.zst`, `tar.gz`, `zip`), whose URL passes the
+  transport rule and whose `cksum` parses. One without a `cksum` is skipped
+  when the primary has one, so an alternate is never less verified.
+- `ArchiveFetcher::fetch` downloads it under its own cache name
+  (`<download key>.alt`), so a zip cached under the primary name is never
+  checked against the alternate's checksum. Only `FetchError::DownloadFailed`
+  and `HttpError` fall back to `dl`; a checksum mismatch, or a verified
+  archive that will not extract, fails the install.
+- The lock records `dl`; the tree checksum from either archive is the same.
+- A fallback restarts the download-progress reports from zero. `size` is
+  parsed but not used yet.
+
 ## Not in the prototype
 
-- Client-side `alt` selection (parsing the field, choosing, fallback) —
-  designed above, not written: it is only useful once a registry serves the
-  field.
 - Single-pass tar extraction. The tar path reads the archive twice (pass 1
   collects names for the layout decision); for zstd that is two decodes.
   Measured cost is in the table; a one-pass extract into a scratch directory
