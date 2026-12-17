@@ -1,0 +1,4 @@
+# Check out every text file with LF line endings, whatever core.autocrlf is
+# set to. rustfmt.toml sets newline_style = "Unix", so a Windows checkout
+# with CRLF fails `cargo fmt --check` on every file.
+* text=auto eol=lf
