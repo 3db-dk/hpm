@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.1] - 2026-12-17
+
 ### Added
 
 - `PackageSource::expected_download_size()`: the size the registry states
