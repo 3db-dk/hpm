@@ -10,6 +10,8 @@ use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
+#[cfg(test)]
+pub(crate) mod alt_tests;
 mod extract;
 #[cfg(test)]
 mod solid_tests;
@@ -84,6 +86,19 @@ pub enum FetchError {
 
     #[error("Checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
+}
+
+impl FetchError {
+    /// True when the archive could not be downloaded at all (an HTTP error
+    /// status or a network failure), as opposed to bytes that arrived and
+    /// were wrong. Only this makes a fetch fall back from an alternate
+    /// archive to the primary one.
+    pub fn is_download_failure(&self) -> bool {
+        matches!(
+            self,
+            FetchError::DownloadFailed { .. } | FetchError::HttpError(_)
+        )
+    }
 }
 
 /// Result of a successful package fetch operation.
@@ -249,6 +264,13 @@ impl ArchiveFetcher {
     /// name and version), verify it, extract it into a staging directory of
     /// its own, and report the extracted tree's checksum.
     ///
+    /// When `source` has an [`alternate`](PackageSource::alternate) archive
+    /// it is downloaded instead of `source.url`. Only a failed download of
+    /// it (an HTTP error status, a network error) falls back to
+    /// `source.url`; a checksum mismatch or an archive that will not
+    /// extract is returned as the error, since the registry vouched for
+    /// those bytes. A fallback restarts the progress reports from zero.
+    ///
     /// Path dependencies don't go through here; they're copied straight
     /// into the dev CAS via `StorageManager::install_as_dev_copy`.
     pub async fn fetch(
@@ -256,35 +278,56 @@ impl ArchiveFetcher {
         source: &PackageSource,
         package_name: &str,
     ) -> Result<FetchResult, FetchError> {
+        let cache_key = crate::storage::layout::download_key(package_name, &source.version)?;
+        if let Some(alt) = &source.alternate {
+            // Its own cache name: a zip left under the primary key must
+            // never be checked against the alternate's checksum.
+            let alt_key = crate::storage::layout::alternate_download_key(&cache_key);
+            match self
+                .fetch_direct_url(
+                    &alt.url,
+                    &alt_key,
+                    package_name,
+                    alt.expected_sha256.as_deref(),
+                )
+                .await
+            {
+                Err(e) if e.is_download_failure() => warn!(
+                    "Could not download the {} archive of {}@{} ({}); downloading {} instead",
+                    alt.format, package_name, source.version, e, source.url
+                ),
+                result => return result,
+            }
+        }
         self.fetch_direct_url(
             &source.url,
-            &source.version,
+            &cache_key,
             package_name,
             source.expected_sha256.as_deref(),
         )
         .await
     }
 
-    /// Fetch a package from a direct URL, verifying the archive bytes
-    /// against `expected_sha256` (when known) before extraction.
+    /// Fetch a package from a direct URL into the cache entry `cache_key`,
+    /// verifying the archive bytes against `expected_sha256` (when known)
+    /// before extraction.
     async fn fetch_direct_url(
         &self,
         url: &str,
-        version: &str,
+        cache_key: &str,
         package_name: &str,
         expected_sha256: Option<&str>,
     ) -> Result<FetchResult, FetchError> {
-        let cache_key = crate::storage::layout::download_key(package_name, version)?;
         // Every fetch extracts into a directory of its own: an extraction is
         // never reused (a crash or a refused entry would leave a partial tree
         // that would be installed unverified), and two fetches of one version
         // never write into, or delete, each other's tree.
-        let package_dir = self.staging_dir.join(private_name(&cache_key));
+        let package_dir = self.staging_dir.join(private_name(cache_key));
 
         info!("Downloading package from {}", url);
 
         let (archive_path, from_cache) =
-            self.download_archive(url, &cache_key, package_name).await?;
+            self.download_archive(url, cache_key, package_name).await?;
 
         // Verify the archive bytes against the registry checksum before
         // anything is extracted. A corrupt or tampered cached archive is
@@ -678,7 +721,7 @@ mod tests {
         let result = fetcher
             .fetch_direct_url(
                 "https://example.invalid/pkg.zip",
-                "1.0.0",
+                "pkg-1.0.0",
                 "pkg",
                 Some(&wrong),
             )
@@ -785,7 +828,7 @@ mod tests {
         let url = serve_once(bytes).await;
 
         let result = fetcher
-            .fetch_direct_url(&url, "1.0.0", "pkg", Some(&digest))
+            .fetch_direct_url(&url, "pkg-1.0.0", "pkg", Some(&digest))
             .await
             .expect("a freshly downloaded archive must verify against its checksum");
         assert!(result.package_path.join("hpm.toml").exists());
@@ -828,7 +871,7 @@ mod tests {
         let url = serve_once(bytes).await;
 
         let result = fetcher
-            .fetch_direct_url(&url, "1.0.0", "big", Some(&digest))
+            .fetch_direct_url(&url, "big-1.0.0", "big", Some(&digest))
             .await
             .expect("a multi-chunk download must verify against its checksum");
         assert_eq!(
@@ -891,7 +934,7 @@ mod tests {
         let url = serve_once(bytes).await;
 
         fetcher
-            .fetch_direct_url(&url, "1.0.0", "acme/big", Some(&digest))
+            .fetch_direct_url(&url, "acme-big-1.0.0", "acme/big", Some(&digest))
             .await
             .unwrap();
 
@@ -953,7 +996,7 @@ mod tests {
         let result = fetcher
             .fetch_direct_url(
                 "https://example.invalid/pkg.zip",
-                "1.0.0",
+                "pkg-1.0.0",
                 "pkg",
                 Some(&sha256_hex(&bytes)),
             )
@@ -1031,7 +1074,7 @@ mod tests {
         let result = fetcher
             .fetch_direct_url(
                 "https://example.invalid/pkg.zip",
-                "1.0.0",
+                "pkg-1.0.0",
                 "pkg",
                 Some(&digest),
             )
@@ -1162,7 +1205,7 @@ mod tests {
 
         for _ in 0..2 {
             let result = fetcher
-                .fetch_direct_url("https://example.invalid/p.tgz", "1.0.0", "pkg", None)
+                .fetch_direct_url("https://example.invalid/p.tgz", "pkg-1.0.0", "pkg", None)
                 .await;
             assert!(
                 matches!(result, Err(FetchError::PathTraversalDetected(_))),

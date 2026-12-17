@@ -817,10 +817,18 @@ mod tests {
                 }
                 _ => {
                     let record = format!(" path={}\n", escaped.display());
-                    // PAX records are "<len> <key>=<value>\n", len counting itself.
-                    let mut len = record.len() + 1;
-                    if (len.to_string() + &record).len() != len {
-                        len += 1;
+                    // PAX records are "<len> <key>=<value>\n", len counting its
+                    // own digits. Iterate to the fixed point: a long temp path
+                    // (Windows) makes len three digits, and a len that is off
+                    // by one makes the reader drop the record, so the test
+                    // never reached the absolute path it is about.
+                    let mut len = record.len();
+                    loop {
+                        let total = len.to_string().len() + record.len();
+                        if total == len {
+                            break;
+                        }
+                        len = total;
                     }
                     let payload = format!("{len}{record}");
                     append_path_record(&mut tar, tar::EntryType::XHeader, payload.as_bytes());

@@ -786,6 +786,7 @@ impl Held {
     ) -> Result<Self, GlobalError> {
         let installed = match PackageManifest::from_path(&entry.install_path.join("hpm.toml")) {
             Ok(manifest) => RegistryEntry {
+                alt: Vec::new(),
                 version: entry.version.clone(),
                 ..closure::entry_of(package.as_str(), &manifest)
             },

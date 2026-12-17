@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A registry entry may offer the same build as a smaller archive in an
+  `alt` list (for example a solid `.tar.zst`). hpm downloads the first one
+  it can read instead of `dl`, and downloads `dl` when that fails; an
+  alternate whose checksum does not match fails the install. `hpm.lock`
+  still records `dl`.
+
 ## [0.48.1] - 2026-12-13
 
 ### Security

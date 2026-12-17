@@ -143,6 +143,7 @@ mod tests {
 
     fn row(version: &Version, yanked: bool) -> RegistryEntry {
         RegistryEntry {
+            alt: Vec::new(),
             name: "acme/rock-tools".to_string(),
             version: version.to_string(),
             cksum: None,

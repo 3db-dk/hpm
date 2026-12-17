@@ -24,7 +24,7 @@ use thiserror::Error;
 
 pub use api::ApiRegistry;
 pub use git::GitRegistry;
-pub use types::{PlatformTag, RegistryDep, RegistryEntry, SearchResults};
+pub use types::{AltArchive, PlatformTag, RegistryDep, RegistryEntry, SearchResults};
 
 /// Errors that can occur during registry operations.
 #[derive(Error, Debug)]
@@ -611,6 +611,7 @@ mod dedupe_tests {
 
     fn build(version: &str, platform: Option<&str>, yanked: bool) -> RegistryEntry {
         RegistryEntry {
+            alt: Vec::new(),
             name: "tumblehead/tumblerig".to_string(),
             version: version.to_string(),
             cksum: None,

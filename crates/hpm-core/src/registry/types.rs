@@ -141,6 +141,50 @@ pub struct RegistryEntry {
     /// emitted (as an empty list) before anything read it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deps: Vec<RegistryDep>,
+    /// Other archives of this same build, in the registry's order of
+    /// preference: typically a smaller solid `.tar.zst` next to the zip in
+    /// `dl`. Each holds exactly the tree `dl` holds. hpm downloads the first
+    /// one it can read instead of `dl` and falls back to `dl` when that
+    /// download fails (see [`crate::PackageSource::with_registry_alternates`]).
+    /// Older hpm versions ignore the field and install `dl`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt: Vec<AltArchive>,
+}
+
+/// One alternate archive on a [`RegistryEntry`]: the same build as the
+/// entry's `dl`, in another archive format, checksummed and signed on its
+/// own because it is a different byte stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AltArchive {
+    /// The archive format, e.g. `"tar.zst"`. A format hpm cannot extract
+    /// (see [`AltArchive::is_readable`]) is skipped.
+    pub fmt: String,
+    /// Download URL of this archive.
+    pub dl: String,
+    /// SHA-256 of this archive's bytes, as `sha256:<hex>` or bare hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cksum: Option<String>,
+    /// Ed25519 signature over this archive's bytes (stored, not checked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
+    /// Key ID used for signing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+    /// Size of the archive in bytes, for showing the real download size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+impl AltArchive {
+    /// The `fmt` values hpm's extractor reads.
+    pub const READABLE_FORMATS: &'static [&'static str] = &["tar.zst", "tar.gz", "zip"];
+
+    /// True when hpm can extract an archive of this format.
+    pub fn is_readable(&self) -> bool {
+        Self::READABLE_FORMATS
+            .iter()
+            .any(|f| self.fmt.eq_ignore_ascii_case(f))
+    }
 }
 
 /// One package-to-package requirement on a [`RegistryEntry`]: `name` is the
@@ -221,6 +265,50 @@ mod tests {
             let json = serde_json::to_string(&raw).unwrap();
             let tag: PlatformTag = serde_json::from_str(&json).unwrap();
             assert_eq!(serde_json::to_string(&tag).unwrap(), json, "tag: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn registry_entry_reads_alt_archives() {
+        let line = r#"{"name":"acme/rock-tools","vers":"1.2.0","dl":"https://packages.studio.example/rock-tools-1.2.0.zip","cksum":"sha256:aa","alt":[{"fmt":"tar.zst","dl":"https://packages.studio.example/rock-tools-1.2.0.tar.zst","cksum":"sha256:bb","sig":"c2ln","kid":"k1","size":115000000,"future":1}]}"#;
+        let entry: RegistryEntry = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            entry.alt,
+            vec![AltArchive {
+                fmt: "tar.zst".to_string(),
+                dl: "https://packages.studio.example/rock-tools-1.2.0.tar.zst".to_string(),
+                cksum: Some("sha256:bb".to_string()),
+                sig: Some("c2ln".to_string()),
+                kid: Some("k1".to_string()),
+                size: Some(115_000_000),
+            }]
+        );
+        assert!(entry.alt[0].is_readable());
+        // An entry without alternates writes no `alt` key, so the lines a
+        // registry already serves round-trip unchanged.
+        let plain: RegistryEntry = serde_json::from_str(
+            r#"{"name":"acme/rock-tools","vers":"1.2.0","dl":"https://packages.studio.example/rock-tools-1.2.0.zip"}"#,
+        )
+        .unwrap();
+        assert!(plain.alt.is_empty());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("alt"));
+    }
+
+    #[test]
+    fn alt_archive_readable_formats() {
+        let alt = |fmt: &str| AltArchive {
+            fmt: fmt.to_string(),
+            dl: String::new(),
+            cksum: None,
+            sig: None,
+            kid: None,
+            size: None,
+        };
+        for fmt in ["tar.zst", "TAR.ZST", "tar.gz", "zip"] {
+            assert!(alt(fmt).is_readable(), "{fmt}");
+        }
+        for fmt in ["tar.xz", "7z", "", "zst"] {
+            assert!(!alt(fmt).is_readable(), "{fmt}");
         }
     }
 

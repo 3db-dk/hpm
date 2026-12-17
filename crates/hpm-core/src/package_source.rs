@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tracing::debug;
 
 /// Errors that can occur when constructing a [`PackageSource`].
 #[derive(Debug, Error)]
@@ -41,6 +42,36 @@ pub struct PackageSource {
     /// verifies the downloaded archive against it before extraction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    /// Another archive of the same build to download instead of `url`
+    /// (from the registry entry's `alt`). The fetcher tries it first and
+    /// falls back to `url` only when its download fails; a checksum
+    /// mismatch is an error, not a reason to fall back. `url` stays what
+    /// the lockfile records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate: Option<AlternateSource>,
+}
+
+/// An alternate archive a [`PackageSource`] prefers over its `url`: the same
+/// tree in another archive format, usually a smaller solid `.tar.zst`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AlternateSource {
+    /// The registry's `fmt` for it, e.g. `"tar.zst"`.
+    pub format: String,
+    /// Direct download URL.
+    pub url: String,
+    /// Expected SHA-256 of this archive's bytes (lowercase hex, no prefix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+}
+
+/// The lowercase hex digest in a registry `cksum` (`"sha256:<hex>"` or bare
+/// hex), or an error for a format hpm cannot verify.
+fn parse_registry_checksum(raw: &str) -> Result<String, PackageSourceError> {
+    let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PackageSourceError::UnsupportedChecksum(raw.to_string()));
+    }
+    Ok(hex.to_ascii_lowercase())
 }
 
 impl PackageSource {
@@ -73,7 +104,60 @@ impl PackageSource {
             url,
             version,
             expected_sha256: None,
+            alternate: None,
         })
+    }
+
+    /// The source for a registry build entry at `version`: its `dl`, its
+    /// `cksum`, and the first of its `alt` archives hpm can use (see
+    /// [`Self::with_registry_alternates`]).
+    pub fn for_registry_entry(
+        entry: &crate::registry::RegistryEntry,
+        version: impl Into<String>,
+    ) -> Result<Self, PackageSourceError> {
+        Ok(Self::url(entry.dl.clone(), version)?
+            .with_registry_checksum(entry.cksum.as_deref())?
+            .with_registry_alternates(&entry.alt))
+    }
+
+    /// Prefer the first of `alts` hpm can use: a format it extracts, a URL
+    /// it would fetch, and a checksum it can verify. An alternate is never
+    /// less verified than the primary archive: once the primary carries a
+    /// checksum (call [`Self::with_registry_checksum`] first), an
+    /// alternate without one is skipped. An unusable alternate is skipped,
+    /// never an error: the primary archive still installs.
+    pub fn with_registry_alternates(mut self, alts: &[crate::registry::AltArchive]) -> Self {
+        self.alternate = alts.iter().find_map(|alt| {
+            if !alt.is_readable() {
+                debug!(
+                    "Skipping alternate archive {}: format {:?}",
+                    alt.dl, alt.fmt
+                );
+                return None;
+            }
+            if let Err(e) = crate::http::check_transport(&alt.dl) {
+                debug!("Skipping alternate archive {}: {}", alt.dl, e);
+                return None;
+            }
+            let expected_sha256 = match alt.cksum.as_deref().map(parse_registry_checksum) {
+                Some(Ok(hex)) => Some(hex),
+                Some(Err(e)) => {
+                    debug!("Skipping alternate archive {}: {}", alt.dl, e);
+                    return None;
+                }
+                None if self.expected_sha256.is_some() => {
+                    debug!("Skipping alternate archive {}: no checksum", alt.dl);
+                    return None;
+                }
+                None => None,
+            };
+            Some(AlternateSource {
+                format: alt.fmt.to_ascii_lowercase(),
+                url: alt.dl.clone(),
+                expected_sha256,
+            })
+        });
+        self
     }
 
     /// Attach the registry entry's `cksum` (e.g. `"sha256:<hex>"` or bare
@@ -85,11 +169,7 @@ impl PackageSource {
         cksum: Option<&str>,
     ) -> Result<Self, PackageSourceError> {
         if let Some(raw) = cksum {
-            let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
-            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(PackageSourceError::UnsupportedChecksum(raw.to_string()));
-            }
-            self.expected_sha256 = Some(hex.to_ascii_lowercase());
+            self.expected_sha256 = Some(parse_registry_checksum(raw)?);
         }
         Ok(self)
     }
@@ -175,6 +255,110 @@ mod tests {
     #[test]
     fn rejects_empty_version() {
         assert!(PackageSource::url("https://example.com/pkg.zip", "").is_err());
+    }
+}
+
+#[cfg(test)]
+mod alternate_tests {
+    use super::*;
+    use crate::registry::{AltArchive, RegistryEntry};
+
+    const ZIP_SUM: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const ZST_SUM: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn alt(fmt: &str, dl: &str, cksum: Option<&str>) -> AltArchive {
+        AltArchive {
+            fmt: fmt.to_string(),
+            dl: dl.to_string(),
+            cksum: cksum.map(str::to_string),
+            sig: None,
+            kid: None,
+            size: None,
+        }
+    }
+
+    fn entry(cksum: Option<&str>, alts: Vec<AltArchive>) -> RegistryEntry {
+        let mut e = crate::registry::test_support::entry("acme/rock-tools", "1.2.0", false);
+        e.dl = "https://packages.studio.example/rock-tools-1.2.0.zip".to_string();
+        e.cksum = cksum.map(str::to_string);
+        e.alt = alts;
+        e
+    }
+
+    #[test]
+    fn takes_the_first_readable_alternate() {
+        let e = entry(
+            Some(ZIP_SUM),
+            vec![
+                alt(
+                    "tar.xz",
+                    "https://packages.studio.example/a.tar.xz",
+                    Some(ZST_SUM),
+                ),
+                alt(
+                    "tar.zst",
+                    "https://packages.studio.example/a.tar.zst",
+                    Some(ZST_SUM),
+                ),
+                alt(
+                    "tar.gz",
+                    "https://packages.studio.example/a.tar.gz",
+                    Some(ZST_SUM),
+                ),
+            ],
+        );
+        let source = PackageSource::for_registry_entry(&e, "1.2.0").unwrap();
+        // The primary stays the zip: it is what the lockfile records.
+        assert_eq!(source.url, e.dl);
+        assert_eq!(source.expected_sha256.as_deref(), Some(&ZIP_SUM[7..]));
+        let chosen = source.alternate.unwrap();
+        assert_eq!(chosen.format, "tar.zst");
+        assert_eq!(chosen.url, "https://packages.studio.example/a.tar.zst");
+        assert_eq!(chosen.expected_sha256.as_deref(), Some(&ZST_SUM[7..]));
+    }
+
+    #[test]
+    fn skips_alternates_it_cannot_use() {
+        let e = entry(
+            Some(ZIP_SUM),
+            vec![
+                // No checksum while the zip has one: would install unverified.
+                alt("tar.zst", "https://packages.studio.example/a.tar.zst", None),
+                // A checksum hpm cannot verify.
+                alt(
+                    "tar.zst",
+                    "https://packages.studio.example/b.tar.zst",
+                    Some("md5:abc"),
+                ),
+                // Plain http off this machine.
+                alt(
+                    "tar.zst",
+                    "http://packages.studio.example/c.tar.zst",
+                    Some(ZST_SUM),
+                ),
+            ],
+        );
+        let source = PackageSource::for_registry_entry(&e, "1.2.0").unwrap();
+        assert_eq!(source.alternate, None);
+        assert_eq!(source.url, e.dl);
+    }
+
+    #[test]
+    fn an_unchecksummed_alternate_is_used_only_when_the_zip_has_none() {
+        let alts = vec![alt(
+            "tar.zst",
+            "https://packages.studio.example/a.tar.zst",
+            None,
+        )];
+        let source = PackageSource::for_registry_entry(&entry(None, alts), "1.2.0").unwrap();
+        assert_eq!(source.alternate.unwrap().expected_sha256, None);
+    }
+
+    #[test]
+    fn no_alternates_means_none() {
+        let source =
+            PackageSource::for_registry_entry(&entry(Some(ZIP_SUM), vec![]), "1.2.0").unwrap();
+        assert_eq!(source.alternate, None);
     }
 }
 

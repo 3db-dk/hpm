@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 /// `package@version` requiring each `(name, req)` of `deps`.
 fn version(package: &str, version: &str, deps: &[(&str, &str)]) -> RegistryEntry {
     RegistryEntry {
+        alt: Vec::new(),
         deps: deps
             .iter()
             .map(|(n, r)| RegistryDep {

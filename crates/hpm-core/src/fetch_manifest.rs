@@ -92,8 +92,7 @@ pub async fn fetch_manifest(
         Some(entry) => entry,
         None => registry_set.get_version(name, &resolved_version).await?,
     };
-    let source = PackageSource::url(entry.dl.clone(), resolved_version.clone())
-        .and_then(|s| s.with_registry_checksum(entry.cksum.as_deref()))
+    let source = PackageSource::for_registry_entry(&entry, resolved_version.clone())
         .map_err(|e| FetchManifestError::Fetch(crate::archive_fetcher::FetchError::from(e)))?;
 
     let fetcher = ArchiveFetcher::for_storage(&storage.config)?;

@@ -293,6 +293,7 @@ mod tests {
 
     fn build_with(platform: Option<&str>, dl: &str) -> RegistryEntry {
         RegistryEntry {
+            alt: Vec::new(),
             name: "tumblehead/tumblerig".to_string(),
             version: "1.0.0".to_string(),
             cksum: None,

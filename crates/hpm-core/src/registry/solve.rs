@@ -751,6 +751,7 @@ mod tests {
         deps: &[(&str, &str)],
     ) -> RegistryEntry {
         RegistryEntry {
+            alt: Vec::new(),
             name: name.to_string(),
             version: version.to_string(),
             cksum: None,

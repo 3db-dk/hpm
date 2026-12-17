@@ -56,6 +56,11 @@ impl Env {
             .current_dir(cwd)
             .env("HOME", self.home.path())
             .env("USERPROFILE", self.home.path())
+            // `hpm init` puts the git identity in `authors`: keep the
+            // machine's (a global config named by GIT_CONFIG_GLOBAL, or the
+            // system one) out of the snapshots.
+            .env("GIT_CONFIG_GLOBAL", self.home.path().join(".gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("RUST_LOG")
             .env_remove("HPM_SIGNING_KEY")
             .output()
