@@ -2,7 +2,10 @@ edition = "2024"
 max_width = 100
 hard_tabs = false
 tab_spaces = 4
-newline_style = "Unix"
+# Line endings are git's job (.gitattributes keeps LF in the repo); a
+# Windows checkout made with core.autocrlf=true has CRLF and must still pass
+# `cargo fmt --check`.
+newline_style = "Auto"
 reorder_imports = true
 reorder_modules = true
 remove_nested_parens = true
