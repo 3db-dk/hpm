@@ -20,7 +20,8 @@ it with [`[storage] home_dir`](configuration.md).
 ├── venvs/                        # Python environments, shared between projects
 │   └── a1b2c3d4e5f60718/         #   named by a hash of the resolved package set
 ├── global/                       # what `hpm global` installed
-│   └── houdini-21.0.json         #   one ledger per Houdini version
+│   ├── houdini-21.0.json         #   one ledger per Houdini version
+│   └── houdini-folder-<id>.json  #   one per folder chosen with --folder
 ├── registry/                     # clones of Git registry indexes
 │   └── <digest of the URL>/
 ├── cache/                        # downloaded archives
@@ -84,4 +85,5 @@ packages directory, and nothing else there:
 | Windows | `%USERPROFILE%\Documents\houdiniX.Y\packages\` |
 
 The file is named `hpm-{creator}.{slug}.json`. `HOUDINI_USER_PREF_DIR`
-overrides the location, as it does for Houdini.
+overrides the location, as it does for Houdini. With `--folder <DIR>` the
+files go into that folder instead, under the same names.

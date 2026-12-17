@@ -22,8 +22,21 @@
 //!    tools, and the user. Nothing here scans that directory to decide what
 //!    to delete — every removal is driven off the ledger and touches only
 //!    files hpm recorded writing. See [`ledger`].
+//!
+//! The manifests go into Houdini's own user packages folder for the version
+//! ([`add`], [`list`], [`remove`]), or into a packages folder the caller
+//! chooses, such as a studio folder on `HOUDINI_PACKAGE_DIR`
+//! ([`add_to_folder`], [`list_folder`], [`remove_from_folder`]). A chosen
+//! folder has a ledger of its own, keyed by the folder ([`folder_key`]), and
+//! holds the set of one Houdini line: the version still decides which
+//! package versions fit and which Python the environments are built for.
+//! Houdini only loads a chosen folder's manifests when that folder is on its
+//! package search path (`HOUDINI_PACKAGE_DIR`); hpm does not put it there.
 
+mod folder;
 pub mod ledger;
+
+pub use folder::{absolute_folder, folder_key, resolved_folder, same_folder};
 
 #[cfg(test)]
 mod deps_tests;
@@ -44,7 +57,24 @@ use crate::registry::requirement::VersionRequirement;
 use crate::registry::solve::{HoudiniTarget, Selection};
 use crate::registry::{RegistryEntry, RegistryError, RegistrySet};
 use crate::storage::{InstalledPackage, StorageManager};
-use ledger::{GlobalEntry, Ledger, LedgerError};
+use ledger::{GlobalEntry, Ledger, LedgerError, LedgerFolder};
+
+/// Where a set of global installs goes: Houdini's own user packages folder
+/// for one version, or a packages folder the caller chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalPlace {
+    UserPrefs(HoudiniVersion),
+    Folder(PathBuf),
+}
+
+impl std::fmt::Display for GlobalPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UserPrefs(version) => write!(f, "for Houdini {version}"),
+            Self::Folder(dir) => write!(f, "in {}", dir.display()),
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum GlobalError {
@@ -90,14 +120,14 @@ pub enum GlobalError {
     /// it requires and the packages already installed globally for this
     /// Houdini. Nothing was written.
     #[error(
-        "'{name}' cannot be installed globally for Houdini {houdini} together with the \
-         packages it requires and the packages already installed there: {source}"
+        "'{name}' cannot be installed globally {place} together with the packages it \
+         requires and the packages already installed there: {source}"
     )]
     Unsatisfiable {
         name: String,
-        houdini: HoudiniVersion,
+        place: GlobalPlace,
         #[source]
-        source: ClosureError,
+        source: Box<ClosureError>,
     },
 
     /// The requirements of a package already installed globally cannot be
@@ -115,23 +145,58 @@ pub enum GlobalError {
         install_path: PathBuf,
     },
 
-    #[error("'{name}' is not installed globally for Houdini {version}.")]
-    NotInstalled {
-        name: String,
-        version: HoudiniVersion,
-    },
+    #[error("'{name}' is not installed globally {place}.")]
+    NotInstalled { name: String, place: GlobalPlace },
 
     /// Another global install still requires the package a remove named.
     #[error(
-        "'{name}' is required by {}, installed globally for Houdini {version}. \
-         Remove {} first.",
+        "'{name}' is required by {}, installed globally {place}. Remove {} first.",
         .dependents.join(", "),
         it_or_them(.dependents)
     )]
     StillRequired {
         name: String,
-        version: HoudiniVersion,
+        place: GlobalPlace,
         dependents: Vec<String>,
+    },
+
+    /// The folder chosen for a folder install is Houdini's own user packages
+    /// folder for a version, which has a ledger of its own.
+    #[error(
+        "{} is the user packages folder of Houdini {version}. Install there by \
+         Houdini version (`hpm global add <package> --houdini {version}`), not as a \
+         chosen folder.",
+        .dir.display()
+    )]
+    FolderIsUserPrefs {
+        dir: PathBuf,
+        version: HoudiniVersion,
+    },
+
+    /// Houdini's user packages folder for the version already holds a chosen
+    /// folder's installs (`HOUDINI_USER_PREF_DIR` changed since).
+    #[error(
+        "Houdini {version}'s user packages folder {} holds installs made into it as a \
+         chosen folder. Manage them with `--folder {}`.",
+        .dir.display(),
+        .dir.display()
+    )]
+    UserPrefsIsFolder {
+        dir: PathBuf,
+        version: HoudiniVersion,
+    },
+
+    /// A chosen folder holds another Houdini line's set.
+    #[error(
+        "{} holds global installs chosen for Houdini {held}. A folder holds the set of \
+         one Houdini line: remove those first, or choose another folder for Houdini \
+         {asked}.",
+        .dir.display()
+    )]
+    FolderHoldsOtherHoudini {
+        dir: PathBuf,
+        held: String,
+        asked: HoudiniVersion,
     },
 
     #[error(
@@ -257,19 +322,58 @@ pub struct GlobalRemove {
     pub dependencies: Vec<GlobalInstall>,
 }
 
-/// One Houdini version's global installs: its ledger under `hpm_home`, and
-/// the directory its manifests go into. The public functions resolve
-/// `packages_dir` from the platform's Houdini preferences
-/// ([`user_packages_dir`]); tests hand in a temporary one.
+/// A chosen packages folder with global installs, as reported by
+/// [`folders`].
+#[derive(Debug, Clone)]
+pub struct GlobalFolder {
+    /// The folder, as the last add into it named it.
+    pub packages_dir: PathBuf,
+    /// The Houdini line its set was chosen for.
+    pub houdini: HoudiniVersion,
+    /// The manifest files hpm recorded writing there, by file name.
+    pub manifest_files: Vec<String>,
+}
+
+/// One set of global installs: its ledger under `hpm_home`, and the
+/// directory its manifests go into. For Houdini's user packages folder the
+/// public functions resolve `packages_dir` from the platform's Houdini
+/// preferences ([`user_packages_dir`]); tests hand in a temporary one.
 struct Target<'a> {
     hpm_home: &'a Path,
     packages_dir: &'a Path,
+    /// The Houdini line the set is chosen for. A folder's list and remove do
+    /// not need one, and pass the one its ledger records.
     version: HoudiniVersion,
+    /// Keyed by `packages_dir` (a chosen folder) rather than by `version`.
+    folder: bool,
 }
 
 impl Target<'_> {
-    fn ledger_path(&self) -> PathBuf {
-        Ledger::path_for(self.hpm_home, self.version)
+    fn ledger_path(&self) -> Result<PathBuf, GlobalError> {
+        if self.folder {
+            Ok(Ledger::path_for_folder(
+                self.hpm_home,
+                &folder_key(self.packages_dir)?,
+            ))
+        } else {
+            Ok(Ledger::path_for(self.hpm_home, self.version))
+        }
+    }
+
+    fn place(&self) -> GlobalPlace {
+        if self.folder {
+            GlobalPlace::Folder(self.packages_dir.to_path_buf())
+        } else {
+            GlobalPlace::UserPrefs(self.version)
+        }
+    }
+
+    /// What a folder ledger records about its folder after an add.
+    fn ledger_folder(&self) -> Option<LedgerFolder> {
+        self.folder.then(|| LedgerFolder {
+            packages_dir: self.packages_dir.to_path_buf(),
+            houdini: self.version.as_dir_component(),
+        })
     }
 
     fn houdini(&self) -> HoudiniTarget {
@@ -309,11 +413,77 @@ pub fn list(hpm_home: &Path, version: HoudiniVersion) -> Result<Vec<GlobalInstal
         hpm_home,
         packages_dir: &packages_dir,
         version,
+        folder: false,
     })
 }
 
+/// Everything installed globally into the chosen packages folder `dir`
+/// (any spelling of it, see [`folder_key`]). Empty when nothing is.
+pub fn list_folder(hpm_home: &Path, dir: &Path) -> Result<Vec<GlobalInstall>, GlobalError> {
+    let packages_dir = absolute_folder(dir)?;
+    let ledger = Ledger::load(&Ledger::path_for_folder(
+        hpm_home,
+        &folder_key(&packages_dir)?,
+    ))?;
+    Ok(ledger
+        .iter()
+        .map(|(name, entry)| GlobalInstall::of(name, entry, &packages_dir))
+        .collect())
+}
+
+/// Every chosen packages folder that holds global installs, with the
+/// manifest files hpm wrote there: what an application launching Houdini
+/// needs to keep them out of a session when the folder is on its package
+/// search path. Sorted by folder.
+pub fn folders(hpm_home: &Path) -> Result<Vec<GlobalFolder>, GlobalError> {
+    let dir = hpm_home.join("global");
+    let read_dir = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(IoOp::wrap("read global ledger directory", &dir, e).into()),
+    };
+    let mut found = Vec::new();
+    for dir_entry in read_dir {
+        let path = dir_entry
+            .map_err(|e| IoOp::wrap("read global ledger directory", &dir, e))?
+            .path();
+        if !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(Ledger::is_folder_ledger_name)
+        {
+            continue;
+        }
+        let ledger = Ledger::load(&path)?;
+        let Some(folder) = ledger.folder.as_ref() else {
+            continue;
+        };
+        if ledger.packages.is_empty() {
+            continue;
+        }
+        let Ok(houdini) = HoudiniVersion::parse(&folder.houdini) else {
+            warn!(
+                "Global ledger {} names Houdini '{}', which is not a version; passed over",
+                path.display(),
+                folder.houdini
+            );
+            continue;
+        };
+        found.push(GlobalFolder {
+            packages_dir: folder.packages_dir.clone(),
+            houdini,
+            manifest_files: ledger
+                .iter()
+                .map(|(_, e)| e.manifest_file.clone())
+                .collect(),
+        });
+    }
+    found.sort_by(|a, b| a.packages_dir.cmp(&b.packages_dir));
+    Ok(found)
+}
+
 fn list_in(target: &Target<'_>) -> Result<Vec<GlobalInstall>, GlobalError> {
-    let ledger = Ledger::load(&target.ledger_path())?;
+    let ledger = Ledger::load(&target.ledger_path()?)?;
     Ok(ledger
         .iter()
         .map(|(name, entry)| GlobalInstall::of(name, entry, target.packages_dir))
@@ -341,18 +511,51 @@ pub fn remove(
             hpm_home,
             packages_dir: &packages_dir,
             version,
+            folder: false,
+        },
+        package,
+    )
+}
+
+/// [`remove`], from the chosen packages folder `dir`.
+pub fn remove_from_folder(
+    hpm_home: &Path,
+    dir: &Path,
+    package: &PackagePath,
+) -> Result<GlobalRemove, GlobalError> {
+    let packages_dir = absolute_folder(dir)?;
+    let ledger = Ledger::load(&Ledger::path_for_folder(
+        hpm_home,
+        &folder_key(&packages_dir)?,
+    ))?;
+    // Only messages read the version of a remove.
+    let version = ledger
+        .folder
+        .as_ref()
+        .and_then(|f| HoudiniVersion::parse(&f.houdini).ok())
+        .unwrap_or(HoudiniVersion {
+            major: 0,
+            minor: 0,
+            build: None,
+        });
+    remove_in(
+        &Target {
+            hpm_home,
+            packages_dir: &packages_dir,
+            version,
+            folder: true,
         },
         package,
     )
 }
 
 fn remove_in(target: &Target<'_>, package: &PackagePath) -> Result<GlobalRemove, GlobalError> {
-    let ledger_path = target.ledger_path();
+    let ledger_path = target.ledger_path()?;
     let ledger = Ledger::load(&ledger_path)?;
     if ledger.get(package).is_none() {
         return Err(GlobalError::NotInstalled {
             name: package.as_str().to_string(),
-            version: target.version,
+            place: target.place(),
         });
     }
 
@@ -367,7 +570,7 @@ fn remove_in(target: &Target<'_>, package: &PackagePath) -> Result<GlobalRemove,
     if keep.contains(package) {
         return Err(GlobalError::StillRequired {
             name: package.as_str().to_string(),
-            version: target.version,
+            place: target.place(),
             dependents: keep
                 .iter()
                 .filter(|p| requires.get(*p).is_some_and(|r| r.contains(package)))
@@ -383,7 +586,10 @@ fn remove_in(target: &Target<'_>, package: &PackagePath) -> Result<GlobalRemove,
         gone.push((p.clone(), target.recorded_manifest(p, entry)?));
     }
 
-    let mut next = Ledger::default();
+    let mut next = Ledger {
+        folder: ledger.folder.clone(),
+        ..Ledger::default()
+    };
     for (p, entry) in ledger.iter().filter(|(p, _)| keep.contains(*p)) {
         let required_by = keep
             .iter()
@@ -404,7 +610,19 @@ fn remove_in(target: &Target<'_>, package: &PackagePath) -> Result<GlobalRemove,
         for (_, path) in &gone {
             journal.delete(path)?;
         }
-        next.save(&ledger_path)?;
+        if target.folder && next.packages.is_empty() {
+            // An emptied folder ledger goes, and with it the Houdini line
+            // the folder was held for.
+            match std::fs::remove_file(&ledger_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(IoOp::wrap("remove global ledger", &ledger_path, e).into());
+                }
+            }
+        } else {
+            next.save(&ledger_path)?;
+        }
         Ok::<(), GlobalError>(())
     })();
     if let Err(e) = committed {
@@ -544,11 +762,135 @@ pub async fn add(
     registry: Option<&str>,
 ) -> Result<GlobalAdd, GlobalError> {
     let packages_dir = user_packages_dir(version)?;
+    let hpm_home = &config.storage.home_dir;
+    // A folder chosen earlier that has since become this version's user
+    // packages folder: two ledgers would claim the same files.
+    let as_folder = Ledger::load(&Ledger::path_for_folder(
+        hpm_home,
+        &folder_key(&packages_dir)?,
+    ))?;
+    if !as_folder.packages.is_empty() {
+        return Err(GlobalError::UserPrefsIsFolder {
+            dir: packages_dir,
+            version,
+        });
+    }
     let target = Target {
-        hpm_home: &config.storage.home_dir,
+        hpm_home,
         packages_dir: &packages_dir,
         version,
+        folder: false,
     };
+    add_with(
+        config,
+        storage,
+        fetcher,
+        registries,
+        &target,
+        name,
+        version_req,
+        registry,
+    )
+    .await
+}
+
+/// [`add`], into the chosen packages folder `dir` rather than Houdini's user
+/// packages folder: a studio folder on `HOUDINI_PACKAGE_DIR`, say. The
+/// folder is created when missing.
+///
+/// `version` is the Houdini line the set is chosen for, as in [`add`]: the
+/// versions that fit, and the Python the environments are built for. A
+/// folder holds one line's set, so an add for another line than the one the
+/// folder holds fails until its installs are removed. Houdini's own user
+/// packages folder of a version with global installs cannot be chosen: it
+/// has its ledger by version.
+#[allow(clippy::too_many_arguments)]
+pub async fn add_to_folder(
+    config: &hpm_config::Config,
+    storage: &StorageManager,
+    fetcher: &ArchiveFetcher,
+    registries: &RegistrySet,
+    dir: &Path,
+    version: HoudiniVersion,
+    name: &str,
+    version_req: &str,
+    registry: Option<&str>,
+) -> Result<GlobalAdd, GlobalError> {
+    let packages_dir = absolute_folder(dir)?;
+    let hpm_home = &config.storage.home_dir;
+    for v in user_prefs_versions(hpm_home, version)? {
+        if let Ok(own) = user_packages_dir(v)
+            && same_folder(&own, &packages_dir)
+        {
+            return Err(GlobalError::FolderIsUserPrefs {
+                dir: packages_dir,
+                version: v,
+            });
+        }
+    }
+    let target = Target {
+        hpm_home,
+        packages_dir: &packages_dir,
+        version,
+        folder: true,
+    };
+    add_with(
+        config,
+        storage,
+        fetcher,
+        registries,
+        &target,
+        name,
+        version_req,
+        registry,
+    )
+    .await
+}
+
+/// `version`, and every Houdini line with a user-packages ledger: the
+/// folders a chosen folder must not be.
+fn user_prefs_versions(
+    hpm_home: &Path,
+    version: HoudiniVersion,
+) -> Result<BTreeSet<HoudiniVersion>, GlobalError> {
+    let mut versions = BTreeSet::from([HoudiniVersion {
+        build: None,
+        ..version
+    }]);
+    let dir = hpm_home.join("global");
+    let read_dir = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(versions),
+        Err(e) => return Err(IoOp::wrap("read global ledger directory", &dir, e).into()),
+    };
+    for dir_entry in read_dir.flatten() {
+        let name = dir_entry.file_name();
+        let Some(v) = name
+            .to_str()
+            .filter(|n| !Ledger::is_folder_ledger_name(n))
+            .and_then(|n| n.strip_prefix("houdini-")?.strip_suffix(".json"))
+            .and_then(|v| HoudiniVersion::parse(v).ok())
+        else {
+            continue;
+        };
+        if !Ledger::load(&dir_entry.path())?.packages.is_empty() {
+            versions.insert(v);
+        }
+    }
+    Ok(versions)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn add_with(
+    config: &hpm_config::Config,
+    storage: &StorageManager,
+    fetcher: &ArchiveFetcher,
+    registries: &RegistrySet,
+    target: &Target<'_>,
+    name: &str,
+    version_req: &str,
+    registry: Option<&str>,
+) -> Result<GlobalAdd, GlobalError> {
     let python = crate::python::PythonHome::for_storage(&config.storage);
     let tools = Tools {
         storage,
@@ -556,7 +898,7 @@ pub async fn add(
         registries,
         python: &python,
     };
-    add_in(&target, &tools, name, version_req, registry).await
+    add_in(target, &tools, name, version_req, registry).await
 }
 
 /// What an add installs with.
@@ -591,8 +933,21 @@ async fn add_in(
     let package = PackagePath::new(name).map_err(|_| GlobalError::InvalidName {
         name: name.to_string(),
     })?;
-    let ledger_path = target.ledger_path();
+    let ledger_path = target.ledger_path()?;
     let ledger = Ledger::load(&ledger_path)?;
+    if let Some(held) = ledger
+        .folder
+        .as_ref()
+        .filter(|_| !ledger.packages.is_empty())
+        && HoudiniVersion::parse(&held.houdini)
+            .is_ok_and(|h| (h.major, h.minor) != (target.version.major, target.version.minor))
+    {
+        return Err(GlobalError::FolderHoldsOtherHoudini {
+            dir: target.packages_dir.to_path_buf(),
+            held: held.houdini.clone(),
+            asked: target.version,
+        });
+    }
 
     let requested = requested_candidates(tools.registries, name, version_req, registry).await?;
     let mut held = Vec::new();
@@ -616,13 +971,14 @@ async fn add_in(
     .await
     .map_err(|source| GlobalError::Unsatisfiable {
         name: name.to_string(),
-        houdini: target.version,
-        source,
+        place: target.place(),
+        source: Box::new(source),
     })?;
 
     let plan = plan(target, &ledger, &package, registry, &selections)?;
     let installed = install_plan(target, tools, &plan).await?;
-    let next = next_ledger(&plan, &installed);
+    let mut next = next_ledger(&plan, &installed);
+    next.folder = target.ledger_folder();
 
     // The packages nothing requires any more, and the old file of a package
     // whose manifest name changed, go once the new manifests are in place.
@@ -686,8 +1042,10 @@ async fn add_in(
     }
     for p in plan.iter().filter(|p| p.write) {
         info!(
-            "Globally installed {}@{} for Houdini {}",
-            p.path, p.version, target.version
+            "Globally installed {}@{} {}",
+            p.path,
+            p.version,
+            target.place()
         );
     }
     let removed = orphans

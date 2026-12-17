@@ -1,4 +1,5 @@
-//! Record of what `hpm global` installed, per Houdini version.
+//! Record of what `hpm global` installed, per Houdini version or per
+//! chosen packages folder.
 //!
 //! The ledger is the authority for global installs. It exists because the
 //! target directory does not belong to hpm: Houdini's user `packages/`
@@ -17,6 +18,17 @@
 //! require it ([`GlobalEntry::required_by`]). `remove` uses that to refuse
 //! removing a package another one still needs, and to take away the
 //! packages only the removed one needed.
+//!
+//! There are two kinds of ledger, both in `~/.hpm/global/`:
+//!
+//! - `houdini-<X.Y>.json`, for Houdini's own user packages folder of one
+//!   `major.minor` ([`Ledger::path_for`]).
+//! - `houdini-folder-<id>.json`, for a packages folder the user chose (a
+//!   studio folder on `HOUDINI_PACKAGE_DIR`, say), keyed by that folder
+//!   ([`Ledger::path_for_folder`]) and recording it in [`Ledger::folder`].
+//!   The `houdini-` prefix is deliberate: hpm 0.49 and older count every
+//!   `houdini-*.json` as a GC root, so an older hpm sharing this `~/.hpm`
+//!   still keeps the store copies a folder install uses.
 
 use hpm_package::{IoOp, PackagePath, atomic_write};
 use serde::{Deserialize, Serialize};
@@ -75,9 +87,25 @@ fn asked_for() -> bool {
     true
 }
 
-/// Contents of one `~/.hpm/global/houdini-<X.Y>.json`.
+/// The packages folder a folder ledger installs into, and the Houdini line
+/// its set was chosen for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerFolder {
+    /// The folder as the last add named it (absolute).
+    pub packages_dir: PathBuf,
+    /// The Houdini line the set was chosen for, `major.minor`. A folder holds
+    /// one line's set: its packages' Python environments are built for that
+    /// line's interpreter.
+    pub houdini: String,
+}
+
+/// Contents of one ledger: `~/.hpm/global/houdini-<X.Y>.json`, or
+/// `~/.hpm/global/houdini-folder-<id>.json` for a chosen folder.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
+    /// Set on a folder ledger only: the folder and the Houdini line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<LedgerFolder>,
     /// Keyed by scoped `creator/slug` (stored as that string), so one
     /// package cannot be globally installed twice at different versions for
     /// the same Houdini. A key that is not a package path fails
@@ -92,6 +120,23 @@ impl Ledger {
         hpm_home
             .join("global")
             .join(format!("houdini-{}.json", version.as_dir_component()))
+    }
+
+    /// Path of the ledger for a chosen packages folder, from the folder's
+    /// identity key (`crate::global::folder_key`): one ledger per folder,
+    /// whatever Houdini line it serves.
+    pub fn path_for_folder(hpm_home: &Path, folder_key: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(folder_key.as_bytes());
+        let id: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        hpm_home
+            .join("global")
+            .join(format!("{FOLDER_LEDGER_PREFIX}{id}.json"))
+    }
+
+    /// Whether `file_name` is a folder ledger's.
+    pub fn is_folder_ledger_name(file_name: &str) -> bool {
+        file_name.starts_with(FOLDER_LEDGER_PREFIX) && file_name.ends_with(".json")
     }
 
     /// Load the ledger, treating a missing file as empty — nothing has been
@@ -142,10 +187,15 @@ impl Ledger {
     }
 }
 
+/// File-name prefix of a folder ledger. It starts with `houdini-` so that an
+/// older hpm's collector, which reads every `houdini-*.json`, counts it.
+const FOLDER_LEDGER_PREFIX: &str = "houdini-folder-";
+
 /// A ledger entry paired with the package it is filed under.
 pub type ScopedEntry = (PackagePath, GlobalEntry);
 
-/// Every global entry across every Houdini version's ledger under `hpm_home`.
+/// Every global entry across every ledger under `hpm_home`: each Houdini
+/// version's and each chosen folder's.
 ///
 /// `hpm clean` uses this: a globally installed package is referenced by no
 /// project, so without these roots the mark-and-sweep would classify its CAS
@@ -214,6 +264,22 @@ mod tests {
         assert!(a.ends_with("global/houdini-21.0.json"));
         assert!(b.ends_with("global/houdini-22.0.json"));
         assert_ne!(a, b);
+    }
+
+    /// A folder ledger is one per folder, and its name starts with
+    /// `houdini-` so that hpm 0.49 and older, whose collector reads every
+    /// `houdini-*.json`, keep the store copies it uses.
+    #[test]
+    fn folder_ledgers_are_per_folder_and_seen_by_older_collectors() {
+        let home = Path::new("/home/u/.hpm");
+        let a = Ledger::path_for_folder(home, "/studio/packages");
+        let b = Ledger::path_for_folder(home, "/show/packages");
+        assert_ne!(a, b);
+        assert_eq!(a, Ledger::path_for_folder(home, "/studio/packages"));
+        let name = a.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("houdini-") && name.ends_with(".json"));
+        assert!(Ledger::is_folder_ledger_name(name));
+        assert!(!Ledger::is_folder_ledger_name("houdini-21.0.json"));
     }
 
     #[test]

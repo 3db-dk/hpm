@@ -119,6 +119,8 @@ struct World {
     python: crate::python::PythonHome,
     releases: Vec<Release>,
     runtime: tokio::runtime::Runtime,
+    /// `packages_dir` is a chosen folder, with a ledger keyed by it.
+    folder: bool,
 }
 
 impl World {
@@ -148,6 +150,7 @@ impl World {
                 .enable_all()
                 .build()
                 .unwrap(),
+            folder: false,
             _temp: temp,
         };
         world.publish(releases);
@@ -174,10 +177,31 @@ impl World {
             hpm_home: &self.hpm_home,
             packages_dir: &self.packages_dir,
             version: hv(),
+            folder: self.folder,
         }
     }
 
+    /// The same machine, installing into a chosen studio folder instead of
+    /// Houdini's user packages folder.
+    fn in_folder(releases: Vec<Release>) -> Self {
+        let mut world = Self::new(releases);
+        world.packages_dir = world._temp.path().join("studio").join("packages");
+        std::fs::create_dir_all(&world.packages_dir).unwrap();
+        std::fs::write(world.packages_dir.join(FOREIGN), FOREIGN_BYTES).unwrap();
+        world.folder = true;
+        world
+    }
+
     fn add(&self, name: &str, req: &str) -> Result<GlobalAdd, GlobalError> {
+        self.add_for(&self.target(), name, req)
+    }
+
+    fn add_for(
+        &self,
+        target: &Target<'_>,
+        name: &str,
+        req: &str,
+    ) -> Result<GlobalAdd, GlobalError> {
         let tools = Tools {
             storage: &self.storage,
             fetcher: &self.fetcher,
@@ -185,7 +209,7 @@ impl World {
             python: &self.python,
         };
         self.runtime
-            .block_on(add_in(&self.target(), &tools, name, req, None))
+            .block_on(add_in(target, &tools, name, req, None))
     }
 
     fn remove(&self, name: &str) -> Result<GlobalRemove, GlobalError> {
@@ -197,12 +221,12 @@ impl World {
     }
 
     fn ledger(&self) -> Ledger {
-        Ledger::load(&self.target().ledger_path()).unwrap()
+        Ledger::load(&self.target().ledger_path().unwrap()).unwrap()
     }
 
     /// The ledger's bytes and every file in Houdini's packages directory.
     fn snapshot(&self) -> (Option<Vec<u8>>, BTreeMap<String, Vec<u8>>) {
-        let ledger = std::fs::read(self.target().ledger_path()).ok();
+        let ledger = std::fs::read(self.target().ledger_path().unwrap()).ok();
         let files = std::fs::read_dir(&self.packages_dir)
             .unwrap()
             .map(|e| {
@@ -496,7 +520,7 @@ fn an_old_ledger_is_read_with_every_entry_asked_for() {
     world.add(RADIAL, "*").unwrap();
     // Rewrite the ledger as hpm 0.46 wrote it: no `explicit`, no
     // `required_by`.
-    let path = world.target().ledger_path();
+    let path = world.target().ledger_path().unwrap();
     let mut json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     for entry in json["packages"].as_object_mut().unwrap().values_mut() {
@@ -1082,6 +1106,15 @@ proptest! {
         run(&mut World::new(releases), ops)?;
     }
 
+    /// The same promises for a chosen packages folder.
+    #[test]
+    fn prop_a_chosen_folder_keeps_every_requirement_met(
+        releases in world_strategy(),
+        ops in ops_strategy(),
+    ) {
+        run(&mut World::in_folder(releases), ops)?;
+    }
+
     /// The same promises where they are hardest to keep: an add whose
     /// newest version needs a newer version of a package installed before
     /// that version was published ([`upgrade_case`]).
@@ -1091,4 +1124,132 @@ proptest! {
     ) {
         run(&mut World::new(releases), ops)?;
     }
+}
+
+// --- Chosen packages folders ------------------------------------------------
+
+/// A chosen folder has a ledger of its own: an add there leaves Houdini's
+/// user packages folder and its ledger alone, and the folder ledger records
+/// the folder and the Houdini line.
+#[test]
+fn a_chosen_folder_has_its_own_ledger() {
+    let world = World::in_folder(radial_world().releases);
+    world.add(RADIAL, "*").unwrap();
+
+    assert!(!Ledger::path_for(&world.hpm_home, hv()).exists());
+    let path = world.target().ledger_path().unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(Ledger::is_folder_ledger_name(name), "{name}");
+    let ledger = world.ledger();
+    let folder = ledger.folder.as_ref().unwrap();
+    assert_eq!(folder.packages_dir, world.packages_dir);
+    assert_eq!(folder.houdini, HOUDINI);
+    assert_eq!(
+        world.installed().keys().cloned().collect::<Vec<_>>(),
+        vec![KIT.to_string(), RADIAL.to_string()]
+    );
+
+    let listed = list_folder(&world.hpm_home, &world.packages_dir).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|i| i.manifest_present));
+    assert!(
+        listed
+            .iter()
+            .all(|i| i.manifest_path.starts_with(&world.packages_dir))
+    );
+
+    let found = folders(&world.hpm_home).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].packages_dir, world.packages_dir);
+    assert_eq!(found[0].houdini, hv());
+    assert_eq!(
+        found[0].manifest_files,
+        vec![
+            "hpm-acme.kit.json".to_string(),
+            "hpm-acme.radial.json".to_string()
+        ]
+    );
+
+    // `hpm clean` counts it: its store copies are in use.
+    let roots: BTreeSet<String> = ledger::all_global_entries(&world.hpm_home)
+        .unwrap()
+        .into_iter()
+        .map(|(p, _)| p.to_string())
+        .collect();
+    assert_eq!(roots, BTreeSet::from([RADIAL.to_string(), KIT.to_string()]));
+}
+
+/// Two folders for one Houdini line are two sets: removing a package from
+/// one leaves it installed in the other.
+#[test]
+fn two_folders_of_one_houdini_line_are_two_sets() {
+    let world = World::in_folder(radial_world().releases);
+    let other = world._temp.path().join("show").join("packages");
+    let other_target = Target {
+        packages_dir: &other,
+        ..world.target()
+    };
+    world.add(RADIAL, "*").unwrap();
+    world.add_for(&other_target, KIT, "0.68.0").unwrap();
+
+    assert_ne!(
+        world.target().ledger_path().unwrap(),
+        other_target.ledger_path().unwrap()
+    );
+    world.remove(RADIAL).unwrap();
+    assert!(world.installed().is_empty());
+    let left = list_folder(&world.hpm_home, &other).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].package, KIT);
+    assert!(other.join("hpm-acme.kit.json").is_file());
+    assert_eq!(folders(&world.hpm_home).unwrap().len(), 1);
+}
+
+/// Another spelling of the folder finds the same ledger.
+#[test]
+fn another_spelling_of_the_folder_finds_its_installs() {
+    let world = World::in_folder(radial_world().releases);
+    world.add(RADIAL, "*").unwrap();
+    let spelled = world.packages_dir.join("..").join("packages").join(".");
+    assert_eq!(list_folder(&world.hpm_home, &spelled).unwrap().len(), 2);
+    remove_from_folder(&world.hpm_home, &spelled, &pkg(RADIAL)).unwrap();
+    assert!(world.installed().is_empty());
+}
+
+/// A folder holds one Houdini line's set; an add for another line fails
+/// with nothing changed, and works once the folder is empty again.
+#[test]
+fn a_folder_holds_one_houdini_line() {
+    let world = World::in_folder(radial_world().releases);
+    world.add(KIT, "0.68.0").unwrap();
+    let before = world.snapshot();
+    let other = Target {
+        version: HoudiniVersion::parse("21.5").unwrap(),
+        ..world.target()
+    };
+    assert!(matches!(
+        world.add_for(&other, RADIAL, "*"),
+        Err(GlobalError::FolderHoldsOtherHoudini { .. })
+    ));
+    assert_eq!(world.snapshot(), before);
+
+    world.remove(KIT).unwrap();
+    assert!(
+        !world.target().ledger_path().unwrap().exists(),
+        "an emptied folder ledger goes"
+    );
+    world.add_for(&other, KIT, "0.68.0").unwrap();
+    assert_eq!(world.ledger().folder.unwrap().houdini, "21.5");
+}
+
+/// Errors about a folder name the folder, not a Houdini version.
+#[test]
+fn folder_errors_name_the_folder() {
+    let world = World::in_folder(radial_world().releases);
+    let err = world.remove(KIT).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains(&world.packages_dir.display().to_string()),
+        "{err}"
+    );
 }

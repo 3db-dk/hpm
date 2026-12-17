@@ -334,6 +334,10 @@ pub enum RegistryAction {
 /// `--houdini <X.Y>` is required rather than detected: hpm has no Houdini
 /// installation discovery, and the preferences directory is per-version, so
 /// guessing would silently write where the user's Houdini never looks.
+///
+/// `--folder <DIR>` installs into a packages folder of your choosing (a
+/// studio folder on `HOUDINI_PACKAGE_DIR`, say) instead of Houdini's user
+/// packages folder. `--houdini` still picks the versions that fit.
 #[derive(Subcommand)]
 pub enum GlobalAction {
     /// Install a package, and the packages it requires, into Houdini's user
@@ -347,6 +351,11 @@ pub enum GlobalAction {
         #[arg(long, value_name = "X.Y")]
         houdini: hpm_core::houdini_prefs::HoudiniVersion,
 
+        /// Install into this packages folder instead of Houdini's user
+        /// packages folder
+        #[arg(long, value_name = "DIR")]
+        folder: Option<std::path::PathBuf>,
+
         /// Resolve from this configured registry only
         #[arg(long)]
         registry: Option<String>,
@@ -354,8 +363,12 @@ pub enum GlobalAction {
     /// List packages installed into Houdini's user preferences
     List {
         /// Houdini version to list, e.g. `21.0`
-        #[arg(long, value_name = "X.Y")]
-        houdini: hpm_core::houdini_prefs::HoudiniVersion,
+        #[arg(long, value_name = "X.Y", required_unless_present = "folder")]
+        houdini: Option<hpm_core::houdini_prefs::HoudiniVersion>,
+
+        /// List this packages folder instead
+        #[arg(long, value_name = "DIR", conflicts_with = "houdini")]
+        folder: Option<std::path::PathBuf>,
     },
     /// Remove a package, and the packages only it required, from Houdini's
     /// user preferences
@@ -365,8 +378,12 @@ pub enum GlobalAction {
         package: String,
 
         /// Houdini version to remove from, e.g. `21.0`
-        #[arg(long, value_name = "X.Y")]
-        houdini: hpm_core::houdini_prefs::HoudiniVersion,
+        #[arg(long, value_name = "X.Y", required_unless_present = "folder")]
+        houdini: Option<hpm_core::houdini_prefs::HoudiniVersion>,
+
+        /// Remove from this packages folder instead
+        #[arg(long, value_name = "DIR", conflicts_with = "houdini")]
+        folder: Option<std::path::PathBuf>,
     },
 }
 
@@ -697,25 +714,35 @@ async fn run_command(
                 GlobalAction::Add {
                     package,
                     houdini,
+                    folder,
                     registry,
                 } => {
                     commands::global::add_package(
                         &config,
                         &package,
                         houdini,
+                        folder.as_deref(),
                         registry.as_deref(),
                         console,
                     )
                     .await
                     .cli_package("global add")?;
                 }
-                GlobalAction::List { houdini } => {
-                    commands::global::list_packages(&config, houdini, console)
+                GlobalAction::List { houdini, folder } => {
+                    let place =
+                        commands::global::place(houdini, folder).cli_package("global list")?;
+                    commands::global::list_packages(&config, &place, console)
                         .await
                         .cli_package("global list")?;
                 }
-                GlobalAction::Remove { package, houdini } => {
-                    commands::global::remove_package(&config, &package, houdini, console)
+                GlobalAction::Remove {
+                    package,
+                    houdini,
+                    folder,
+                } => {
+                    let place =
+                        commands::global::place(houdini, folder).cli_package("global remove")?;
+                    commands::global::remove_package(&config, &package, &place, console)
                         .await
                         .cli_package("global remove")?;
                 }
