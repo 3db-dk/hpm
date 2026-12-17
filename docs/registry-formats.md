@@ -67,7 +67,8 @@ An entry can offer the same build in a smaller archive, such as a solid
 ```
 
 - `fmt` is `tar.zst`, `tar.gz` or `zip`; hpm skips formats it cannot read.
-  `cksum` is the SHA-256 of *that* archive, and `size` its size in bytes.
+  `cksum` is the SHA-256 of *that* archive, and `size` its size in bytes
+  (shown as the download size; hpm does not check it).
 - hpm downloads the first alternate it can use instead of `dl`. It skips an
   alternate without a checksum when `dl` has one.
 - If that download fails (an HTTP error or no connection), hpm downloads

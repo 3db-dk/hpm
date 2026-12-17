@@ -2,7 +2,7 @@
 
 Status: `hpm pack --solid` is merged behind a hidden flag, and hpm reads
 `alt` and installs from it (see "Installing from `alt`" below). Not in
-`SUMMARY.md`. No registry serves `alt` yet.
+`SUMMARY.md`.
 
 ## Why
 
@@ -121,8 +121,11 @@ Written as designed above:
   and `HttpError` fall back to `dl`; a checksum mismatch, or a verified
   archive that will not extract, fails the install.
 - The lock records `dl`; the tree checksum from either archive is the same.
-- A fallback restarts the download-progress reports from zero. `size` is
-  parsed but not used yet.
+- A fallback restarts the download-progress reports from zero.
+- `size` is carried on the chosen `AlternateSource`, and
+  `PackageSource::expected_download_size` returns it so an application can
+  show the download size before the download starts. hpm itself does not
+  check the downloaded length against it.
 
 ## Not in the prototype
 

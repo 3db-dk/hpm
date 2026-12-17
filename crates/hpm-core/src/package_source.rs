@@ -62,6 +62,11 @@ pub struct AlternateSource {
     /// Expected SHA-256 of this archive's bytes (lowercase hex, no prefix).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    /// Size of this archive in bytes, as the registry's `size` states it.
+    /// Informational only (see [`PackageSource::expected_download_size`]):
+    /// nothing checks the downloaded length against it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// The lowercase hex digest in a registry `cksum` (`"sha256:<hex>"` or bare
@@ -155,9 +160,19 @@ impl PackageSource {
                 format: alt.fmt.to_ascii_lowercase(),
                 url: alt.dl.clone(),
                 expected_sha256,
+                size: alt.size,
             })
         });
         self
+    }
+
+    /// The size in bytes of the archive hpm will download first, when the
+    /// registry stated it: the alternate's `size`. `None` when there is no
+    /// alternate (registry entries carry no size for `dl`) or it gave none.
+    /// For showing a download size before the download starts; if the
+    /// alternate's download fails, the fallback to `url` has another size.
+    pub fn expected_download_size(&self) -> Option<u64> {
+        self.alternate.as_ref().and_then(|alt| alt.size)
     }
 
     /// Attach the registry entry's `cksum` (e.g. `"sha256:<hex>"` or bare
@@ -311,6 +326,7 @@ mod alternate_tests {
         // The primary stays the zip: it is what the lockfile records.
         assert_eq!(source.url, e.dl);
         assert_eq!(source.expected_sha256.as_deref(), Some(&ZIP_SUM[7..]));
+        assert_eq!(source.expected_download_size(), None);
         let chosen = source.alternate.unwrap();
         assert_eq!(chosen.format, "tar.zst");
         assert_eq!(chosen.url, "https://packages.studio.example/a.tar.zst");
@@ -355,10 +371,34 @@ mod alternate_tests {
     }
 
     #[test]
+    fn the_download_size_is_the_chosen_alternates() {
+        let mut unreadable = alt(
+            "tar.xz",
+            "https://packages.studio.example/a.tar.xz",
+            Some(ZST_SUM),
+        );
+        unreadable.size = Some(1);
+        let mut zst = alt(
+            "tar.zst",
+            "https://packages.studio.example/a.tar.zst",
+            Some(ZST_SUM),
+        );
+        zst.size = Some(115_000_000);
+        let source = PackageSource::for_registry_entry(
+            &entry(Some(ZIP_SUM), vec![unreadable, zst]),
+            "1.2.0",
+        )
+        .unwrap();
+        assert_eq!(source.expected_download_size(), Some(115_000_000));
+        assert_eq!(source.alternate.unwrap().size, Some(115_000_000));
+    }
+
+    #[test]
     fn no_alternates_means_none() {
         let source =
             PackageSource::for_registry_entry(&entry(Some(ZIP_SUM), vec![]), "1.2.0").unwrap();
         assert_eq!(source.alternate, None);
+        assert_eq!(source.expected_download_size(), None);
     }
 }
 

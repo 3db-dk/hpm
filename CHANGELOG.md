@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `PackageSource::expected_download_size()`: the size the registry states
+  for the alternate archive hpm will download, so an application that
+  embeds hpm can show the download size before it starts.
+
 ## [0.49.0] - 2026-12-17
 
 ### Added
