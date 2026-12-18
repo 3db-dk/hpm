@@ -155,7 +155,7 @@ impl StorageManager {
     }
 
     /// GC roots contributed by `hpm global` installs, across every Houdini
-    /// version's ledger.
+    /// version's ledger and every chosen packages folder's.
     ///
     /// A ledger that cannot be read is a hard error rather than an empty
     /// result: "there are no global installs" and "I cannot tell what is

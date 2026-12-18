@@ -532,6 +532,19 @@ them. So global installs are tracked in a ledger at
 `list` reads it, `remove` deletes exactly the filenames it records, and
 nothing ever scans the directory to decide what to delete.
 
+The same operations also take a packages folder the caller chooses
+(`add_to_folder`, `list_folder`, `remove_from_folder`). Such a folder gets
+its own ledger, `~/.hpm/global/houdini-folder-<id>.json`, where the id is a
+hash of `global::folder_key`: the folder canonicalized as far as it exists,
+case-folded on Windows, so every spelling of one folder finds one ledger.
+The ledger records the folder and the Houdini line its set was chosen for
+(`Ledger::folder`), and an add for another line is refused while the folder
+holds packages, because their venvs were built for the first line's Python.
+The `houdini-` prefix keeps older hpm versions, whose collector reads every
+`houdini-*.json`, counting it as a root. `global::folders` lists the chosen
+folders and their manifest files for an embedder that has to keep them out
+of a launched session.
+
 A global add chooses its set with the project resolver,
 `registry::closure::select_closed`, over the same registry source
 `hpm install` uses. The package asked for and the packages already added by

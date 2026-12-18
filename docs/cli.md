@@ -551,10 +551,16 @@ Install a package into Houdini's user preferences, so it loads in every
 session of one Houdini version without a project or launcher wiring.
 
 ```
-hpm global add    <PACKAGE> --houdini <X.Y> [--registry <name>]
-hpm global list             --houdini <X.Y>
-hpm global remove <PACKAGE> --houdini <X.Y>
+hpm global add    <PACKAGE> --houdini <X.Y> [--folder <DIR>] [--registry <name>]
+hpm global list             --houdini <X.Y> | --folder <DIR>
+hpm global remove <PACKAGE> --houdini <X.Y> | --folder <DIR>
 ```
+
+| Flag | Description |
+|------|-------------|
+| `--houdini <X.Y>` | The Houdini version. `add` always needs it; `list` and `remove` need it unless `--folder` is given. |
+| `--folder <DIR>` | Use this packages folder instead of Houdini's user preferences. See [Installing into a folder you choose](#installing-into-a-folder-you-choose). |
+| `--registry <name>` | `add` only: resolve the package from this configured registry. |
 
 `<PACKAGE>` is `creator/slug` or `creator/slug@version`; a bare name resolves
 to the highest non-yanked version. Resolution goes through the configured
@@ -628,6 +634,32 @@ There is no `hpm global update` yet: with no manifest to rewrite, updating is
 `hpm global add` at the new version, which replaces the entry in place and
 moves the packages it requires as described above.
 
+### Installing into a folder you choose
+
+`--folder <DIR>` writes the manifests into a packages folder you name, such
+as a studio folder every artist's Houdini reads through
+`HOUDINI_PACKAGE_DIR`, instead of Houdini's user preferences. Everything
+above applies to it, with these differences:
+
+- The folder has a ledger of its own, kept per folder rather than per
+  Houdini version. Two folders used for the same Houdini version are two
+  separate sets: a package can be in both, and removing it from one leaves
+  the other alone.
+- `--houdini` still picks the versions that fit and the Python the
+  environments are built for. A folder holds the set for one Houdini
+  version: adding for another version fails until the folder's packages are
+  removed. `list` and `remove` take `--folder` alone.
+- Houdini reads the folder only when it is on `HOUDINI_PACKAGE_DIR`; hpm does
+  not put it there.
+- The folder is created if it is missing. Different spellings of one folder
+  (a relative path, other letter case on Windows, a symbolic link) find the
+  same ledger.
+- Houdini's own user preferences folder cannot be chosen with `--folder`;
+  use `--houdini` alone for it.
+- The store copies the folder's packages use are your machine's: an artist
+  whose Houdini reads the folder needs those paths too, so a folder shared
+  between machines works only where they see the same hpm store.
+
 **Examples**
 
 ```sh
@@ -635,6 +667,8 @@ hpm global add acme/utility-nodes --houdini 21.0
 hpm global add acme/utility-nodes@1.2.0 --houdini 21.0 --registry studio
 hpm global list --houdini 21.0
 hpm global remove acme/utility-nodes --houdini 21.0
+hpm global add acme/rock-tools --houdini 21.0 --folder /studio/houdini/packages
+hpm global list --folder /studio/houdini/packages
 ```
 
 Only public packages resolve today: the standalone CLI has nowhere to store

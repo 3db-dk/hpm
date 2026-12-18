@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `hpm global add|list|remove --folder <DIR>` installs into a packages
+  folder you choose, such as a studio folder on `HOUDINI_PACKAGE_DIR`,
+  instead of Houdini's user preferences. Each folder has its own ledger, so
+  two folders for one Houdini version are two separate sets, and
+  `hpm clean` keeps the packages they use. `--houdini` still picks the
+  versions that fit; a folder holds one Houdini version's set.
+- For applications that embed hpm: `global::add_to_folder`,
+  `global::list_folder`, `global::remove_from_folder`, `global::folders`
+  (each chosen folder with the manifest files hpm wrote there) and
+  `global::same_folder`.
+
+### Changed
+
+- `GlobalError::NotInstalled`, `StillRequired` and `Unsatisfiable` carry a
+  `place` (`GlobalPlace`: a Houdini version or a folder) instead of a
+  Houdini version; `Unsatisfiable`'s `source` is boxed.
+
 ## [0.49.1] - 2026-12-17
 
 ### Added
