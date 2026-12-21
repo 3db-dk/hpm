@@ -66,3 +66,6 @@ contract.
 Docs are load-bearing prose *and* API reference: `architecture.md` and
 `api-overview.md` name concrete types and functions that nothing compiles or
 link-checks. When renaming a public type, grep `docs/` for the old name.
+
+## Guardrails & Verification
+- [REVIEW.md](REVIEW.md) · [CODEOWNERS](CODEOWNERS) · [.claude/settings.json](.claude/settings.json) · [.claude/skills/verify/SKILL.md](.claude/skills/verify/SKILL.md)

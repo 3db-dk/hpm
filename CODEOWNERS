@@ -1,0 +1,7 @@
+/.woodpecker/ @soren-n
+/.claude/ @soren-n
+/CODEOWNERS @soren-n
+/REVIEW.md @soren-n
+/Cargo.toml @soren-n
+/deny.toml @soren-n
+/ci/ @soren-n
