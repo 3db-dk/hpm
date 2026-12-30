@@ -622,8 +622,12 @@ the manifest's `{ path = "...", link = ? }` spec:
   it skips ignored directories without descending into them, but
   only when the ignore files have no `!` rules, because a `!` rule can
   re-include a file under an ignored directory (the nearest matching rule
-  wins). Subsequent working-tree edits don't reach the install until the next
-  `hpm install`.
+  wins). Non-ignored linked folders (symlinks or Windows junctions to a
+  directory) and broken symlinks are not descended into and are returned in
+  `InstallOutcome::skipped_links` on every sync (including cache-hit
+  reuses) so `hpm install` and embedding applications can warn rather than
+  leaving their contents out silently. Subsequent working-tree edits don't
+  reach the install until the next `hpm install`.
 - **Link** (`link = true`): `install_as_dev_link` creates a symlink
   (Unix) or NTFS junction (Windows) at `_dev/<slug>@<version>/` pointing
   at the canonicalized workspace. Edits are live; Houdini's HPATH

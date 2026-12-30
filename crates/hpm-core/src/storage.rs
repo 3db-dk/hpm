@@ -479,7 +479,10 @@ impl StorageManager {
     ) -> Result<InstalledPackage, StorageError> {
         let manifest = PackageManifest::from_path(&source_path.join("hpm.toml"))?;
         check_declared_identity(&manifest, requested_name, requested_version)?;
-        self.install_inner(source_path, InstallStyle::CasCopy).await
+        Ok(self
+            .install_inner(source_path, InstallStyle::CasCopy)
+            .await?
+            .0)
     }
 
     /// Install a path-dependency into the dev subtree
@@ -498,7 +501,10 @@ impl StorageManager {
         &self,
         source_path: &std::path::Path,
     ) -> Result<InstalledPackage, StorageError> {
-        self.install_inner(source_path, InstallStyle::DevCopy).await
+        Ok(self
+            .install_inner(source_path, InstallStyle::DevCopy)
+            .await?
+            .0)
     }
 
     /// Install a path-dependency into the dev subtree as a symlink (Unix) or
@@ -522,14 +528,33 @@ impl StorageManager {
         &self,
         source_path: &std::path::Path,
     ) -> Result<InstalledPackage, StorageError> {
-        self.install_inner(source_path, InstallStyle::DevLink).await
+        Ok(self
+            .install_inner(source_path, InstallStyle::DevLink)
+            .await?
+            .0)
+    }
+
+    /// Install a path dependency (as a link or a copy, downgrading native
+    /// links to copies as [`Self::install_as_dev_link`] does) and return any
+    /// non-ignored symlinks/junctions skipped while staging a dev copy.
+    pub(crate) async fn install_dev_reporting(
+        &self,
+        source_path: &std::path::Path,
+        link: bool,
+    ) -> Result<(InstalledPackage, Vec<crate::packer::SkippedLink>), StorageError> {
+        let style = if link {
+            InstallStyle::DevLink
+        } else {
+            InstallStyle::DevCopy
+        };
+        self.install_inner(source_path, style).await
     }
 
     async fn install_inner(
         &self,
         source_path: &std::path::Path,
         style: InstallStyle,
-    ) -> Result<InstalledPackage, StorageError> {
+    ) -> Result<(InstalledPackage, Vec<crate::packer::SkippedLink>), StorageError> {
         // Read and parse the manifest before choosing the final install
         // style: its `[compat].platforms` can force a DevLink down to a
         // DevCopy (see below), which also changes the log kind.
@@ -605,12 +630,13 @@ impl StorageManager {
                     // Another install finished this version first (copies
                     // only ever land whole, by rename). It may already be
                     // loaded by a running Houdini: keep it.
-                    return self.keep_concurrent_install(
+                    let kept = self.keep_concurrent_install(
                         &staged,
                         &target_dir,
                         &manifest.package.path,
                         version,
-                    );
+                    )?;
+                    return Ok((kept, Vec::new()));
                 }
                 // A tree without `hpm.toml` (an older hpm's in-place copy cut
                 // short) or a stale link is replaced; never `remove_dir_all`
@@ -625,12 +651,13 @@ impl StorageManager {
                     // appeared since the clear is another install's finished
                     // copy of this version.
                     if is_committed_copy(&target_dir) {
-                        return self.keep_concurrent_install(
+                        let kept = self.keep_concurrent_install(
                             &staged,
                             &target_dir,
                             &manifest.package.path,
                             version,
-                        );
+                        )?;
+                        return Ok((kept, Vec::new()));
                     }
                     remove_stage(&staged);
                     return Err(IoOp::wrap("commit store copy to", &target_dir, e).into());
@@ -645,12 +672,15 @@ impl StorageManager {
                     );
                 }
                 info!("Successfully installed {kind}{}@{}", name, version);
-                Ok(InstalledPackage {
-                    version: version.clone(),
-                    manifest,
-                    install_path: target_dir,
-                    is_dev: false,
-                })
+                Ok((
+                    InstalledPackage {
+                        version: version.clone(),
+                        manifest,
+                        install_path: target_dir,
+                        is_dev: false,
+                    },
+                    Vec::new(),
+                ))
             }
 
             InstallStyle::DevCopy => {
@@ -683,6 +713,7 @@ impl StorageManager {
                         })??
                 };
                 let hash = image.hash.clone();
+                let skipped_links = image.skipped_links;
                 let target_dir = dev_copy_target(&dev_container, &hash);
 
                 // Clear only a stale *link* left by a prior DevLink install of
@@ -744,12 +775,15 @@ impl StorageManager {
                     );
                 }
 
-                Ok(InstalledPackage {
-                    version: version.clone(),
-                    manifest,
-                    install_path: target_dir,
-                    is_dev: true,
-                })
+                Ok((
+                    InstalledPackage {
+                        version: version.clone(),
+                        manifest,
+                        install_path: target_dir,
+                        is_dev: true,
+                    },
+                    skipped_links,
+                ))
             }
 
             InstallStyle::DevLink => {
@@ -774,12 +808,15 @@ impl StorageManager {
                     .map_err(|e| IoOp::wrap("create dev link at", &target_dir, e))?;
 
                 info!("Successfully installed {kind}{}@{}", name, version);
-                Ok(InstalledPackage {
-                    version: version.clone(),
-                    manifest,
-                    install_path: target_dir,
-                    is_dev: true,
-                })
+                Ok((
+                    InstalledPackage {
+                        version: version.clone(),
+                        manifest,
+                        install_path: target_dir,
+                        is_dev: true,
+                    },
+                    Vec::new(),
+                ))
             }
         }
     }

@@ -18,7 +18,7 @@
 //! paths is the user's responsibility, not a background-service concern.
 
 use anyhow::{Context, Result};
-use hpm_core::packer::{StageFilter, build_ignore_rules, stage_to_dir};
+use hpm_core::packer::{StageFilter, build_ignore_rules, stage_to_dir_report};
 use hpm_package::Platform;
 use std::collections::HashMap;
 use std::fs;
@@ -130,14 +130,17 @@ pub async fn build(options: BuildOptions, console: &mut Console) -> Result<()> {
 
     // The staging walk is shared with `hpm pack` (packer::create_archive),
     // so build and pack can never disagree on what ships where.
-    let copied = stage_to_dir(&package_root, &output_dir, &ignore, Some(&filter))
+    let staged = stage_to_dir_report(&package_root, &output_dir, &ignore, Some(&filter))
         .with_context(|| format!("Failed to stage into {}", output_dir.display()))?;
+    for link in &staged.skipped_links {
+        console.warn(link);
+    }
 
     console.success(format!(
         "Built {} v{} ({} file(s), profile={}{})",
         manifest.package.name,
         manifest.package.version,
-        copied,
+        staged.files_copied,
         options.profile,
         platform
             .as_ref()

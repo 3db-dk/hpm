@@ -1944,6 +1944,7 @@ mod lock_building {
                 },
                 checksum: checksum.map(str::to_string),
                 source,
+                skipped_links: Vec::new(),
             },
         )
     }
@@ -3356,5 +3357,88 @@ mod required_packages {
             .unwrap();
 
         assert_eq!(versions(&again), versions(&first));
+    }
+
+    /// A dev-copy sync (including a native package downgraded from `link = true`)
+    /// reports every non-ignored linked folder in `InstallOutcome::skipped_links`
+    /// on both the initial copy and subsequent cache-hit launches. A true
+    /// `link = true` pure-data dev install follows the workspace directly and
+    /// reports nothing.
+    #[tokio::test]
+    async fn dev_copy_sync_reports_linked_folder_on_first_and_reused_launch() {
+        let temp = TempDir::new().unwrap();
+        let index = world(&temp);
+        let external = temp.path().join("main-checkout-bin");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("plugin.dll"), b"dll").unwrap();
+
+        let make_link = |dest: &Path| {
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&external, dest).unwrap();
+            #[cfg(windows)]
+            junction::create(&external, dest).unwrap();
+        };
+
+        // Native package with `link = true` (downgraded to dev copy, the real
+        // TumbleRig worktree scenario).
+        let native_pkg = temp.path().join("native-pkg");
+        std::fs::create_dir_all(&native_pkg).unwrap();
+        std::fs::write(
+            native_pkg.join("hpm.toml"),
+            r#"[package]
+path = "acme/native-rig"
+name = "Native Rig"
+version = "1.0.0"
+
+[compat]
+platforms = ["windows-x86_64", "linux-x86_64", "macos-aarch64"]
+"#,
+        )
+        .unwrap();
+        make_link(&native_pkg.join("bin/22.0"));
+
+        // Pure-data package with `link = true` (stays a dev link).
+        let data_pkg = temp.path().join("data-pkg");
+        std::fs::create_dir_all(&data_pkg).unwrap();
+        std::fs::write(
+            data_pkg.join("hpm.toml"),
+            r#"[package]
+path = "acme/data-pkg"
+name = "Data Pkg"
+version = "1.0.0"
+"#,
+        )
+        .unwrap();
+        make_link(&data_pkg.join("extra"));
+
+        let native_path = native_pkg.to_string_lossy().replace('\\', "/");
+        let data_path = data_pkg.to_string_lossy().replace('\\', "/");
+        let deps = format!(
+            "\"acme/native-rig\" = {{ path = \"{native_path}\", link = true }}\n\
+             \"acme/data-pkg\" = {{ path = \"{data_path}\", link = true }}\n"
+        );
+        let manager = project(&temp, &index, &deps);
+
+        let expected = vec![crate::packer::SkippedLink {
+            path: "bin/22.0".to_string(),
+            kind: crate::packer::SkippedLinkKind::Directory,
+        }];
+
+        // First sync materializes the dev copy.
+        let first = manager.sync_dependencies().await.unwrap();
+        let native_first = first.iter().find(|(n, _)| n == "acme/native-rig").unwrap();
+        let data_first = first.iter().find(|(n, _)| n == "acme/data-pkg").unwrap();
+        assert_eq!(native_first.1.skipped_links, expected);
+        assert!(data_first.1.skipped_links.is_empty());
+
+        // Second sync reuses the content-addressed copy and still warns.
+        let second = manager.sync_dependencies().await.unwrap();
+        let native_second = second.iter().find(|(n, _)| n == "acme/native-rig").unwrap();
+        assert_eq!(
+            native_second.1.package.install_path,
+            native_first.1.package.install_path
+        );
+        assert_eq!(native_second.1.skipped_links, expected);
     }
 }

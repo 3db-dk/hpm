@@ -133,4 +133,4 @@ pub use archive_fetcher::{ArchiveFetcher, DownloadProgress, FetchError, FetchRes
 pub use asset_index::{AssetIndex, AssetIndexError, collect_assets};
 pub use fetch_manifest::{FetchManifestError, fetch_manifest};
 pub use package_source::{AlternateSource, PackageSource, PackageSourceError};
-pub use packer::{PackError, PackResult};
+pub use packer::{PackError, PackResult, SkippedLink, SkippedLinkKind};

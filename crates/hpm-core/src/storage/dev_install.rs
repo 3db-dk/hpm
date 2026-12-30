@@ -6,7 +6,7 @@
 //! [`StorageManager`](super::StorageManager) impl can read top-down.
 
 use super::error::StorageError;
-use crate::packer::{StageFilter, build_ignore_rules, collect_stage_entries};
+use crate::packer::{SkippedLink, StageFilter, build_ignore_rules, collect_stage_entries};
 use hpm_package::platform::Platform;
 use hpm_package::{IoOp, PackageManifest};
 use sha2::{Digest, Sha256};
@@ -227,6 +227,8 @@ pub(super) struct DevCopyImage {
     pub(super) entries: Vec<(PathBuf, String)>,
     /// Hex SHA-256 over the entries; see [`dev_copy_image`].
     pub(super) hash: String,
+    /// Non-ignored symlinks or Windows junctions left out of the copy.
+    pub(super) skipped_links: Vec<SkippedLink>,
 }
 
 /// Compute the install image of the `source` workspace: exactly the files
@@ -263,7 +265,9 @@ pub(super) fn dev_copy_image(
     };
     let filter = StageFilter::new(&stage, target.as_ref())?;
     let ignore = build_ignore_rules(source)?;
-    let mut entries = collect_stage_entries(source, &ignore, Some(&filter), None)?;
+    let staged = collect_stage_entries(source, &ignore, Some(&filter), None)?;
+    let mut entries = staged.entries;
+    let skipped_links = staged.skipped_links;
 
     if !entries.iter().any(|(_, dest)| dest == "hpm.toml") {
         entries.push((source.join("hpm.toml"), "hpm.toml".to_string()));
@@ -293,6 +297,7 @@ pub(super) fn dev_copy_image(
     Ok(DevCopyImage {
         entries,
         hash: crate::digest::finish_hex(hasher),
+        skipped_links,
     })
 }
 
@@ -617,6 +622,7 @@ mod tests {
                 let mut expected: BTreeSet<String> =
                     collect_stage_entries(src, &ignore, Some(&filter), None)
                         .unwrap()
+                        .entries
                         .into_iter()
                         .map(|(_, dest)| dest)
                         .collect();
@@ -713,6 +719,44 @@ mod tests {
         assert_eq!(
             image.hash,
             "992535ccf765f57086f5cb097255debb5f963ab35d223834d5c4e159ec3fa302"
+        );
+    }
+
+    /// A dev-copy image records any non-ignored linked folder skipped during
+    /// staging so `hpm install` and embedders can warn on every launch.
+    #[test]
+    fn dev_copy_image_reports_skipped_linked_folders() {
+        let external = tempfile::TempDir::new().unwrap();
+        write(&external.path().join("plugin.dll"), "dll");
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path();
+        write(
+            &src.join("hpm.toml"),
+            "[package]\npath = \"acme/rig\"\nname = \"Rig\"\nversion = \"1.0.0\"\n",
+        );
+        write(&src.join(".gitignore"), "ignored_bin/\n");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(external.path(), src.join("bin/22.0")).unwrap();
+            std::os::unix::fs::symlink(external.path(), src.join("ignored_bin")).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            junction::create(external.path(), src.join("bin/22.0")).unwrap();
+            junction::create(external.path(), src.join("ignored_bin")).unwrap();
+        }
+
+        let manifest = PackageManifest::from_path(&src.join("hpm.toml")).unwrap();
+        let image = dev_copy_image(src, &manifest).unwrap();
+        assert_eq!(
+            image.skipped_links,
+            vec![crate::packer::SkippedLink {
+                path: "bin/22.0".to_string(),
+                kind: crate::packer::SkippedLinkKind::Directory,
+            }]
         );
     }
 }

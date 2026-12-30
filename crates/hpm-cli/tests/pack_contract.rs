@@ -312,3 +312,106 @@ fn a_refused_pack_still_prints_the_validation_warnings() {
         "{err}"
     );
 }
+
+fn link_dir(target: &Path, link: &Path) {
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let win_link = link.to_string_lossy().replace('/', "\\");
+        let win_target = target.to_string_lossy().replace('/', "\\");
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J", &win_link, &win_target])
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+}
+
+/// A non-ignored linked folder (symlink or Windows junction) warns on stderr
+/// in `hpm pack`, `hpm check`, `hpm build`, and dev-copy `hpm install`, even
+/// with `RUST_LOG` unset.
+#[test]
+fn linked_folder_warns_on_stderr_in_pack_check_build_and_install() {
+    let external = TempDir::new().unwrap();
+    std::fs::write(external.path().join("plugin.dll"), b"dll").unwrap();
+
+    let pkg = Pkg::new(&format!(
+        "{MANIFEST}\n[stage]\ninclude = [\"otls/**\", \"bin/**\"]\n"
+    ));
+    link_dir(external.path(), &pkg.dir().join("bin/22.0"));
+
+    // hpm pack
+    let pack_out = pkg.pack(&[]);
+    assert!(pack_out.status.success(), "{}", stderr(&pack_out));
+    assert!(
+        stderr(&pack_out).contains("bin/22.0"),
+        "hpm pack should warn naming bin/22.0: {}",
+        stderr(&pack_out)
+    );
+
+    // hpm check
+    let check_out = Command::new(env!("CARGO_BIN_EXE_hpm"))
+        .args(["check"])
+        .current_dir(pkg.dir())
+        .env("HOME", pkg.home.path())
+        .env("USERPROFILE", pkg.home.path())
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert!(check_out.status.success(), "{}", stderr(&check_out));
+    assert!(
+        stderr(&check_out).contains("bin/22.0"),
+        "hpm check should warn naming bin/22.0: {}",
+        stderr(&check_out)
+    );
+
+    // hpm build
+    let build_dir = pkg.work.path().join("built");
+    let build_out = Command::new(env!("CARGO_BIN_EXE_hpm"))
+        .args(["build", "--output", build_dir.to_str().unwrap()])
+        .current_dir(pkg.dir())
+        .env("HOME", pkg.home.path())
+        .env("USERPROFILE", pkg.home.path())
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert!(build_out.status.success(), "{}", stderr(&build_out));
+    assert!(
+        stderr(&build_out).contains("bin/22.0"),
+        "hpm build should warn naming bin/22.0: {}",
+        stderr(&build_out)
+    );
+
+    // hpm install (dev copy of a path dependency)
+    let project_dir = pkg.work.path().join("consumer");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let dep_path = pkg.dir().to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        project_dir.join("hpm.toml"),
+        format!(
+            "[package]\npath = \"acme/consumer\"\nname = \"Consumer\"\nversion = \"1.0.0\"\n\n\
+             [dependencies]\n\"acme/packme\" = {{ path = \"{dep_path}\" }}\n"
+        ),
+    )
+    .unwrap();
+    let install_out = Command::new(env!("CARGO_BIN_EXE_hpm"))
+        .args(["install"])
+        .current_dir(&project_dir)
+        .env("HOME", pkg.home.path())
+        .env("USERPROFILE", pkg.home.path())
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap();
+    assert!(install_out.status.success(), "{}", stderr(&install_out));
+    assert!(
+        stderr(&install_out).contains("bin/22.0"),
+        "hpm install should warn naming bin/22.0: {}",
+        stderr(&install_out)
+    );
+}

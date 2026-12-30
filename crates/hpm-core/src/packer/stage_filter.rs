@@ -8,11 +8,67 @@ use hpm_package::manifest::StageConfig;
 use hpm_package::path_util::relative_path_to_forward_slash;
 use hpm_package::platform::Platform;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::PackError;
+
+/// Why a symlink (or Windows junction) in a package tree was left out of the
+/// staged image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkippedLinkKind {
+    /// A symlink or Windows junction to a directory: the staging walk does not
+    /// descend through links, so the folder's contents are left out.
+    Directory,
+    /// A symlink whose target cannot be read (missing or inaccessible).
+    Broken { reason: String },
+}
+
+/// A non-ignored symlink (or Windows junction) in a package tree that staging
+/// skipped. Returned to callers of `hpm pack`, `hpm build`, `hpm check` and
+/// dev-copy installs so a linked folder (such as a worktree's linked `bin/`
+/// directory) is surfaced instead of disappearing silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedLink {
+    /// Forward-slash path relative to the package root (e.g. `bin/22.0`).
+    pub path: String,
+    pub kind: SkippedLinkKind,
+}
+
+impl fmt::Display for SkippedLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            SkippedLinkKind::Directory => write!(
+                f,
+                "Skipping linked folder {} — its contents will not be included. \
+                 Replace it with a real directory if the package needs them.",
+                self.path
+            ),
+            SkippedLinkKind::Broken { reason } => {
+                write!(f, "Skipping broken symlink {}: {}", self.path, reason)
+            }
+        }
+    }
+}
+
+/// Output of [`collect_stage_entries`]: the staged files paired with their
+/// archive-relative paths, plus any non-ignored symlinks/junctions skipped by
+/// the walk.
+pub(crate) struct StagedEntries {
+    pub(crate) entries: Vec<(PathBuf, String)>,
+    pub(crate) skipped_links: Vec<SkippedLink>,
+}
+
+/// Result of materialising an install image with [`stage_to_dir_report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageResult {
+    /// Number of files copied into the output directory.
+    pub files_copied: usize,
+    /// Non-ignored symlinks or Windows junctions left out of the staged tree.
+    pub skipped_links: Vec<SkippedLink>,
+}
 
 /// A single `from -> to` placement rule compiled from `[stage.platform.*]`.
 struct CompiledPlaceRule {
@@ -122,6 +178,18 @@ impl StageFilter {
         }
         Some(rel_path.to_string())
     }
+
+    /// Whether `rel_path` (or a directory at `rel_path`) is excluded by an
+    /// explicit `[stage].exclude` glob. Does not consult `include` or
+    /// per-platform `place` rules, because a linked directory (e.g. `bin/22.0`)
+    /// does not itself match a file-level pattern like `bin/22.0/*.dll` even
+    /// though the files behind it would have.
+    pub(crate) fn is_excluded(&self, rel_path: &str) -> bool {
+        let as_dir = format!("{rel_path}/");
+        self.exclude
+            .iter()
+            .any(|p| p.matches(rel_path) || p.matches(&as_dir))
+    }
 }
 
 fn compile_patterns(globs: &[String]) -> Result<Vec<Pattern>, PackError> {
@@ -190,8 +258,9 @@ pub(crate) fn collect_stage_entries(
     ignore: &Gitignore,
     stage_filter: Option<&StageFilter>,
     skip_prefix: Option<&Path>,
-) -> Result<Vec<(PathBuf, String)>, PackError> {
+) -> Result<StagedEntries, PackError> {
     let mut entries: Vec<(PathBuf, String)> = Vec::new();
+    let mut skipped_links: Vec<SkippedLink> = Vec::new();
     // Archive path -> the workspace path staged there.
     let mut placed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Prune ignored directories instead of descending into them: `.git/`,
@@ -259,25 +328,33 @@ pub(crate) fn collect_stage_entries(
         // walk deliberately doesn't follow links. Testing it alone therefore
         // dropped every symlink from the archive silently — a package laying
         // out `libfoo.so -> libfoo.so.1.2.3`, the normal Unix convention,
-        // shipped without `libfoo.so` and nothing said so. Resolve the link
-        // instead: a symlink to a file is packed as an ordinary file holding
-        // the target's bytes, which is also what keeps archives symlink-free
-        // (extraction refuses to materialise links — see
-        // `archive_fetcher::extract`).
+        // shipped without `libfoo.so`. Resolve the link instead: a symlink to
+        // a file is packed as an ordinary file holding the target's bytes,
+        // which is also what keeps archives symlink-free (extraction refuses
+        // to materialise links — see `archive_fetcher::extract`).
         let packable = if entry.file_type().is_file() {
             true
         } else if entry.file_type().is_symlink() {
+            let rel_str = relative_path_to_forward_slash(relative);
             match std::fs::metadata(path) {
-                // Symlink to a directory: the walk won't descend into it
-                // without `follow_links`, so its contents would go missing
-                // just as quietly. Say so rather than half-packing.
+                // Symlink (or Windows junction) to a directory: the walk won't
+                // descend into it without `follow_links`, so its contents would
+                // go missing quietly. Check directory-only ignore rules (e.g.
+                // `build/`) and explicit `[stage].exclude` first so ignored
+                // links stay quiet, then record and warn on the rest.
                 Ok(md) if md.is_dir() => {
-                    tracing::warn!(
-                        "Skipping symlinked directory {} — its contents will not \
-                         be packed. Replace it with a real directory if the \
-                         package needs them.",
-                        relative.display()
-                    );
+                    let ignored_as_dir = ignore
+                        .matched_path_or_any_parents(relative, true)
+                        .is_ignore();
+                    let excluded = stage_filter.is_some_and(|f| f.is_excluded(&rel_str));
+                    if !ignored_as_dir && !excluded {
+                        let skipped = SkippedLink {
+                            path: rel_str,
+                            kind: SkippedLinkKind::Directory,
+                        };
+                        tracing::warn!("{skipped}");
+                        skipped_links.push(skipped);
+                    }
                     false
                 }
                 // A link to a file outside the package tree would ship that
@@ -294,7 +371,17 @@ pub(crate) fn collect_stage_entries(
                 // Broken link: nothing to read, and `File::open` would other-
                 // wise fail the whole pack later with a less obvious message.
                 Err(e) => {
-                    tracing::warn!("Skipping broken symlink {}: {}", relative.display(), e);
+                    let excluded = stage_filter.is_some_and(|f| f.is_excluded(&rel_str));
+                    if !excluded {
+                        let skipped = SkippedLink {
+                            path: rel_str,
+                            kind: SkippedLinkKind::Broken {
+                                reason: e.to_string(),
+                            },
+                        };
+                        tracing::warn!("{skipped}");
+                        skipped_links.push(skipped);
+                    }
                     false
                 }
             }
@@ -332,7 +419,10 @@ pub(crate) fn collect_stage_entries(
         }
         entries.push((path.to_path_buf(), archive_path));
     }
-    Ok(entries)
+    Ok(StagedEntries {
+        entries,
+        skipped_links,
+    })
 }
 
 /// Refuse to put a private key in anything that leaves the workspace (an
@@ -357,7 +447,8 @@ pub(super) fn refuse_private_keys(entries: &[(PathBuf, String)]) -> Result<(), P
 
 /// Materialise the install image into `output_dir` — the same file set and
 /// placement [`create_archive`] would put in a zip, as a directory tree.
-/// Returns the number of files copied. Backs `hpm build`.
+/// Returns the number of files copied. See [`stage_to_dir_report`] to also
+/// inspect any non-ignored symlinks/junctions skipped during the walk.
 ///
 /// [`create_archive`]: super::create_archive
 pub fn stage_to_dir(
@@ -366,16 +457,27 @@ pub fn stage_to_dir(
     ignore: &Gitignore,
     stage_filter: Option<&StageFilter>,
 ) -> Result<usize, PackError> {
+    Ok(stage_to_dir_report(package_dir, output_dir, ignore, stage_filter)?.files_copied)
+}
+
+/// [`stage_to_dir`], also returning any non-ignored symlinks or Windows
+/// junctions the walk skipped. Backs `hpm build`.
+pub fn stage_to_dir_report(
+    package_dir: &Path,
+    output_dir: &Path,
+    ignore: &Gitignore,
+    stage_filter: Option<&StageFilter>,
+) -> Result<StageResult, PackError> {
     // If the output dir sits inside the package root, exclude it from the
     // walk — otherwise a re-run would recursively stage the previous output.
     let skip = output_dir
         .strip_prefix(package_dir)
         .ok()
         .map(Path::to_path_buf);
-    let entries = collect_stage_entries(package_dir, ignore, stage_filter, skip.as_deref())?;
-    refuse_private_keys(&entries)?;
+    let staged = collect_stage_entries(package_dir, ignore, stage_filter, skip.as_deref())?;
+    refuse_private_keys(&staged.entries)?;
 
-    for (source, archive_path) in &entries {
+    for (source, archive_path) in &staged.entries {
         let dest = output_dir.join(archive_path);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
@@ -383,5 +485,8 @@ pub fn stage_to_dir(
         }
         fs::copy(source, &dest).map_err(|e| IoOp::wrap("copy staged file to", &dest, e))?;
     }
-    Ok(entries.len())
+    Ok(StageResult {
+        files_copied: staged.entries.len(),
+        skipped_links: staged.skipped_links,
+    })
 }

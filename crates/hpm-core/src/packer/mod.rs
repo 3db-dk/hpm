@@ -30,7 +30,10 @@ pub use signing::{
     load_signing_key_from_pem, sign_archive, sign_bytes,
 };
 pub(crate) use stage_filter::collect_stage_entries;
-pub use stage_filter::{StageFilter, build_ignore_rules, stage_to_dir};
+pub use stage_filter::{
+    SkippedLink, SkippedLinkKind, StageFilter, StageResult, build_ignore_rules, stage_to_dir,
+    stage_to_dir_report,
+};
 
 /// Errors from packing operations.
 #[derive(Debug, thiserror::Error)]
