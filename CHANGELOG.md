@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.50.1] - 2026-12-30
+
+### Changed
+
+- Repository maintenance and contributor tooling: added local verification
+  scripts (`scripts/check.sh` and `scripts/check.ps1`) and review guidelines
+  (`REVIEW.md` and `CODEOWNERS`). No changes to the `hpm` CLI or libraries.
+
 ## [0.50.0] - 2026-12-18
 
 ### Added
