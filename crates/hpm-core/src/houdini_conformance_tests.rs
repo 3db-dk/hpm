@@ -33,6 +33,21 @@ fn hconfig_path(hfs: &Path) -> PathBuf {
     hfs.join("bin").join(exe)
 }
 
+/// Build an `hconfig` command isolated from the host user's Houdini preferences
+/// directory (`HOUDINI_USER_PREF_DIR`), so user-installed packages (such as a
+/// personal `ocio.json` shadowing `$HFS/packages/ocio.json`) cannot inject
+/// unrelated warnings or variable overrides into conformance assertions.
+fn hconfig_command(hfs: &Path, packages_dir: &Path, temp_root: &Path) -> std::process::Command {
+    let user_pref_dir = temp_root.join("houdini_user_pref");
+    std::fs::create_dir_all(&user_pref_dir).expect("failed to create temp HOUDINI_USER_PREF_DIR");
+    let mut cmd = std::process::Command::new(hconfig_path(hfs));
+    cmd.env("HFS", hfs)
+        .env("HOUDINI_PACKAGE_DIR", packages_dir)
+        .env("HOUDINI_USER_PREF_DIR", &user_pref_dir)
+        .env("HOUDINI_PACKAGE_VERBOSE", "1");
+    cmd
+}
+
 /// Locate a Houdini HFS root: `$HFS` first, then the platform-standard
 /// install locations, newest-looking directory first (byte-wise descending
 /// name sort — good enough to pick a working install).
@@ -295,10 +310,7 @@ fn houdini_resolves_generated_packages_per_method() {
     // hconfig writes the verbose package log to stderr. Its exit status is
     // unreliable (broken help-python setups make it exit non-zero after
     // the log is complete), so key off the log content instead.
-    let output = std::process::Command::new(hconfig_path(&hfs))
-        .env("HFS", &hfs)
-        .env("HOUDINI_PACKAGE_DIR", &pm.project_paths.packages_dir)
-        .env("HOUDINI_PACKAGE_VERBOSE", "1")
+    let output = hconfig_command(&hfs, &pm.project_paths.packages_dir, temp_dir.path())
         .output()
         .expect("failed to spawn hconfig");
     let log = format!(
@@ -429,10 +441,7 @@ fn houdini_set_overwrites_path_registered_ocio_seed() {
     // contents. `$HFS/packages/ocio.json` loads additively, so its seed is
     // always in play; our project override (if any) merges after it.
     let resolve_ocio = || -> Option<Vec<String>> {
-        let output = std::process::Command::new(hconfig_path(&hfs))
-            .env("HFS", &hfs)
-            .env("HOUDINI_PACKAGE_DIR", &pm.project_paths.packages_dir)
-            .env("HOUDINI_PACKAGE_VERBOSE", "1")
+        let output = hconfig_command(&hfs, &pm.project_paths.packages_dir, temp_dir.path())
             .output()
             .expect("failed to spawn hconfig");
         let log = format!(
@@ -591,10 +600,7 @@ fn houdini_evaluates_both_bounds_of_the_emitted_enable() {
     pm.write_project_overrides_manifest(&IndexMap::new())
         .unwrap();
 
-    let output = std::process::Command::new(hconfig_path(&hfs))
-        .env("HFS", &hfs)
-        .env("HOUDINI_PACKAGE_DIR", &pm.project_paths.packages_dir)
-        .env("HOUDINI_PACKAGE_VERBOSE", "1")
+    let output = hconfig_command(&hfs, &pm.project_paths.packages_dir, temp_dir.path())
         .output()
         .expect("failed to spawn hconfig");
     let log = format!(
@@ -695,10 +701,7 @@ fn houdini_loads_manually_extracted_package_with_missing_dependency() {
     )
     .unwrap();
 
-    let output = std::process::Command::new(hconfig_path(&hfs))
-        .env("HFS", &hfs)
-        .env("HOUDINI_PACKAGE_DIR", &packages_dir)
-        .env("HOUDINI_PACKAGE_VERBOSE", "1")
+    let output = hconfig_command(&hfs, &packages_dir, temp_dir.path())
         .output()
         .expect("failed to spawn hconfig");
     let log = format!(
@@ -712,7 +715,8 @@ fn houdini_loads_manually_extracted_package_with_missing_dependency() {
     );
 
     assert!(
-        !log.contains("will be disabled"),
+        !log.lines()
+            .any(|line| line.contains("manual-tool") && line.contains("will be disabled")),
         "Houdini disabled a manually-extracted package because a dependency \
          was absent — dependencies must not be emitted as hard `requires`:\n{log}"
     );
