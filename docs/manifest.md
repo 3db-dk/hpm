@@ -751,6 +751,7 @@ category    = "Sop"
 tab_submenu = "Studio/Dynamics"
 icon        = "SOP_rbd"
 source      = "otls/rbd.hda"
+thumbnail   = "thumbnails/studio--rbd_configure--2.0.svg"
 
 [[operators]]
 kind      = "dso"
@@ -769,6 +770,7 @@ source    = "dso/scatter.so"
 | `tab_submenu` | no | TAB submenu path, e.g. `Studio/Dynamics`. |
 | `icon` | no | Icon identifier, e.g. `SOP_rbd`. |
 | `source` | no | Where the operator's file lives **in the produced package** (after `[stage]` placement) — either a single archive-relative path or a per-platform table (see below). When set, `hpm pack` checks it against the produced archive. |
+| `thumbnail` | no | Package-relative path to a node thumbnail image (SVG) shipped inside the package, e.g. `thumbnails/studio--rbd_configure--2.0.svg`. Must be relative, use `/` separators, and contain no `..` components. Emitted as `thumbnail` on the operator's asset; `hpm pack` checks it against the produced archive like `source`. |
 
 **Per-platform `source` (multi-platform DSOs)**
 
@@ -795,11 +797,11 @@ name/category with no path and no check.)
 
 **Verifying sources at pack time**
 
-By default `hpm pack` *warns* when a declared `source` is missing from the
-produced archive. Pass `--verify-assets` to make it a hard error instead (and
-delete the invalid archive) — recommended in CI so a package never publishes an
-index advertising a file it doesn't ship. The check runs against the built
-archive, so build compiled artifacts before packing.
+By default `hpm pack` *warns* when a declared `source` or `thumbnail` is
+missing from the produced archive. Pass `--verify-assets` to make it a hard
+error instead (and delete the invalid archive) — recommended in CI so a package
+never publishes an index advertising a file it doesn't ship. The check runs
+against the built archive, so build compiled artifacts before packing.
 
 Why declarations rather than reading the files? The HDA container format is
 officially undocumented and can change between Houdini versions, and a

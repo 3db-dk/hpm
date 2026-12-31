@@ -290,6 +290,87 @@ fn a_missing_operator_source_warns_without_verify_assets() {
     assert_eq!(pkg.archives().len(), 1);
 }
 
+/// `hpm pack --json --verify-assets` emits a declared `thumbnail` on its asset
+/// and omits the key on assets that don't declare one.
+#[test]
+fn pack_json_emits_operator_thumbnail_and_omits_when_absent() {
+    let pkg = Pkg::new(&format!(
+        "{MANIFEST}\n\
+         [[operators]]\n\
+         kind = \"hda\"\n\
+         type_name = \"acme::packme::1.0\"\n\
+         category = \"Sop\"\n\
+         source = \"otls/packme.hda\"\n\
+         thumbnail = \"thumbnails/acme--packme--1.0.svg\"\n\n\
+         [[operators]]\n\
+         kind = \"hda\"\n\
+         type_name = \"acme::other::1.0\"\n\
+         category = \"Sop\"\n\
+         source = \"otls/packme.hda\"\n"
+    ));
+    pkg.write("otls/packme.hda", "hda-bytes");
+    pkg.write(
+        "thumbnails/acme--packme--1.0.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+    );
+
+    let out = pkg.pack(&["--json", "--verify-assets"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    let assets = json["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2);
+    assert_eq!(
+        assets[0]["thumbnail"],
+        serde_json::json!("thumbnails/acme--packme--1.0.svg")
+    );
+    assert!(assets[1].get("thumbnail").is_none(), "{}", assets[1]);
+}
+
+/// Without `--verify-assets` a missing operator thumbnail warns and keeps the
+/// archive; with `--verify-assets` it fails and removes the archive.
+#[test]
+fn a_missing_operator_thumbnail_warns_or_fails_with_verify_assets() {
+    let manifest = format!(
+        "{MANIFEST}\n\
+         [[operators]]\n\
+         kind = \"hda\"\n\
+         type_name = \"acme::packme::1.0\"\n\
+         category = \"Sop\"\n\
+         source = \"otls/packme.hda\"\n\
+         thumbnail = \"thumbnails/missing.svg\"\n"
+    );
+
+    let pkg_warn = Pkg::new(&manifest);
+    pkg_warn.write("otls/packme.hda", "hda-bytes");
+    let out = pkg_warn.pack(&["--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out)
+            .contains("Declared operator thumbnail not found in archive: thumbnails/missing.svg"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(pkg_warn.archives().len(), 1);
+
+    let pkg_fail = Pkg::new(&manifest);
+    pkg_fail.write("otls/packme.hda", "hda-bytes");
+    let out = pkg_fail.pack(&["--json", "--verify-assets"]);
+    assert!(!out.status.success(), "pack should fail");
+    let err = stderr(&out);
+    assert!(
+        err.contains("thumbnail")
+            && err.contains("thumbnails/missing.svg")
+            && err.contains("The archive was removed"),
+        "{err}"
+    );
+    assert!(
+        pkg_fail.archives().is_empty(),
+        "invalid archive must be removed: {:?}",
+        pkg_fail.archives()
+    );
+}
+
 /// A pack refused by validation still prints the validation warnings
 /// before the errors.
 #[test]

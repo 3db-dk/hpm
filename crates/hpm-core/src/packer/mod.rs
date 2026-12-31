@@ -142,6 +142,15 @@ pub enum PackError {
         sources.join("\n  - ")
     )]
     MissingOperatorSources { sources: Vec<String> },
+
+    #[error(
+        "operator thumbnail(s) declared in [[operators]] but missing from the packed archive:\n  - {}\n\n\
+         `thumbnail` must name the image's path inside the package (after [stage] placement). \
+         Generate the thumbnails before packing, fix the path, or make sure [stage] includes \
+         them. The archive was removed.",
+        thumbnails.join("\n  - ")
+    )]
+    MissingOperatorThumbnails { thumbnails: Vec<String> },
 }
 
 /// Archive layout inputs: root-level injected files and the hpackage
