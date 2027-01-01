@@ -310,21 +310,25 @@ const LARGE_PACKAGE: u64 = 100 * 1024 * 1024;
 /// gitignored build tree is not counted. A failure to walk it is an error
 /// finding, since pack would fail the same way.
 fn check_package_size(project_dir: &Path, manifest: &PackageManifest, report: &mut Report) {
-    let entries = crate::packer::build_ignore_rules(project_dir).and_then(|ignore| {
+    let staged = crate::packer::build_ignore_rules(project_dir).and_then(|ignore| {
         let filter = crate::packer::StageFilter::new(&manifest.stage, None)?;
         crate::packer::collect_stage_entries(project_dir, &ignore, Some(&filter), None)
     });
-    let entries = match entries {
-        Ok(entries) => entries,
+    let staged = match staged {
+        Ok(staged) => staged,
         Err(e) => {
             report.error(format!("Could not measure the package contents: {}", e));
             return;
         }
     };
 
+    for link in &staged.skipped_links {
+        report.warning(link.to_string());
+    }
+
     let mut total_size = 0u64;
     let mut large_files = Vec::new();
-    for (path, _) in &entries {
+    for (path, _) in &staged.entries {
         let size = match fs::metadata(path) {
             Ok(metadata) => metadata.len(),
             Err(e) => {
@@ -500,7 +504,9 @@ mod tests {
             let manifest = PackageManifest::from_path(&dir.path().join("hpm.toml")).unwrap();
             let ignore = crate::packer::build_ignore_rules(dir.path()).unwrap();
             let filter = crate::packer::StageFilter::new(&manifest.stage, None).unwrap();
-            let staged = crate::packer::collect_stage_entries(dir.path(), &ignore, Some(&filter), None).unwrap();
+            let staged = crate::packer::collect_stage_entries(dir.path(), &ignore, Some(&filter), None)
+                .unwrap()
+                .entries;
             let sizes: Vec<(String, u64)> = staged
                 .iter()
                 .map(|(path, _)| {
@@ -557,5 +563,36 @@ mod tests {
             .filter(|w| w.starts_with("Large file"))
             .collect();
         assert_eq!(large, ["Large file detected: data/c.bin (10.0 MB)"]);
+    }
+
+    /// `check_package` warns when a non-ignored linked folder sits in the
+    /// package tree, and stays quiet for an ignored one.
+    #[test]
+    fn warns_about_non_ignored_linked_folder() {
+        let external = TempDir::new().unwrap();
+        let dir = package("[package]\npath = \"studio/p\"\nname = \"P\"\nversion = \"1.0.0\"\n");
+        std::fs::write(dir.path().join(".gitignore"), "ignored_dir/\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+
+        let make_link = |dest: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(external.path(), dest).unwrap();
+            #[cfg(windows)]
+            junction::create(external.path(), dest).unwrap();
+        };
+        make_link(&dir.path().join("bin/22.0"));
+        make_link(&dir.path().join("ignored_dir"));
+
+        let report = check_package(dir.path());
+        assert!(
+            report.is_valid(),
+            "linked folder is a warning, not an error"
+        );
+        let link_warnings: Vec<_> = warnings(&report)
+            .into_iter()
+            .filter(|w| w.contains("linked folder"))
+            .collect();
+        assert_eq!(link_warnings.len(), 1, "{:?}", warnings(&report));
+        assert!(link_warnings[0].contains("bin/22.0"), "{link_warnings:?}");
     }
 }

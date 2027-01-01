@@ -911,6 +911,7 @@ mod properties {
 
             let walked: BTreeSet<String> = collect_stage_entries(dir.path(), &ignore, None, None)
                 .unwrap()
+                .entries
                 .into_iter()
                 .map(|(_, dest)| dest)
                 .collect();
@@ -952,7 +953,8 @@ mod properties {
             }
 
             match collect_stage_entries(dir.path(), &ignore, Some(&filter), None) {
-                Ok(entries) => {
+                Ok(staged) => {
+                    let entries = staged.entries;
                     let mut seen = BTreeSet::new();
                     for (source, dest) in &entries {
                         prop_assert!(!dest.is_empty(), "{:?} staged at the image root itself", source);
@@ -1229,4 +1231,156 @@ fn private_keys_are_never_packed() {
 /// the test source holds no key-shaped literal for secret scanners to flag.
 fn pem_line(edge: &str, kind: &str) -> String {
     format!("-----{edge} {kind}{} KEY-----", "PRIVATE")
+}
+
+/// Create a linked directory (symlink on Unix, NTFS junction on Windows —
+/// works without Developer Mode or admin rights).
+fn link_dir(target: &Path, link: &Path) {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    junction::create(target, link).unwrap();
+}
+
+/// A non-ignored linked folder (symlink or Windows junction) is left out of
+/// staging and surfaced in `skipped_links` across `collect_stage_entries`,
+/// `stage_to_dir_report`, and `pack_package` (without duplicating warnings
+/// when `--solid` is also enabled). Linked folders excluded by `.gitignore`
+/// (including trailing-slash directory rules) or `[stage].exclude` stay quiet,
+/// while file-level `[stage].include` / `place` rules never hide a linked
+/// folder warning.
+#[test]
+fn linked_folders_are_reported_when_not_ignored_and_quiet_when_ignored() {
+    let external = TempDir::new().unwrap();
+    fs::write(external.path().join("plugin.dll"), b"dll-bytes").unwrap();
+
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("hpm.toml"),
+        r#"[package]
+path = "studio/test-pkg"
+name = "Test Package"
+version = "1.0.0"
+description = "Test package"
+authors = ["Tester"]
+keywords = ["test"]
+
+[stage]
+include = ["otls/**", "bin/**"]
+exclude = ["excluded_link/**"]
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("README.md"), "# Test").unwrap();
+    fs::create_dir_all(dir.path().join("otls")).unwrap();
+    fs::write(dir.path().join("otls/tool.hda"), b"hda").unwrap();
+    fs::write(dir.path().join(".gitignore"), "build/\nignored_link/\n").unwrap();
+
+    // Non-ignored linked folder (the worktree `bin/22.0` case).
+    link_dir(external.path(), &dir.path().join("bin/22.0"));
+    // Ignored via parent directory rule.
+    link_dir(external.path(), &dir.path().join("build/cache"));
+    // Ignored directly via trailing-slash directory rule.
+    link_dir(external.path(), &dir.path().join("ignored_link"));
+    // Excluded via `[stage].exclude`.
+    link_dir(external.path(), &dir.path().join("excluded_link"));
+
+    let manifest = hpm_package::PackageManifest::from_path(&dir.path().join("hpm.toml")).unwrap();
+    let ignore = build_ignore_rules(dir.path()).unwrap();
+    let filter = StageFilter::new(&manifest.stage, None).unwrap();
+
+    let staged = collect_stage_entries(dir.path(), &ignore, Some(&filter), None).unwrap();
+    let expected = vec![SkippedLink {
+        path: "bin/22.0".to_string(),
+        kind: SkippedLinkKind::Directory,
+    }];
+    assert_eq!(staged.skipped_links, expected);
+    assert!(
+        !staged
+            .entries
+            .iter()
+            .any(|(_, dest)| dest.contains("plugin.dll")),
+        "contents behind a linked folder are not copied: {:?}",
+        staged.entries
+    );
+
+    // `stage_to_dir_report` (`hpm build`) surfaces the same skipped link.
+    let build_out = TempDir::new().unwrap();
+    let build_res =
+        stage_to_dir_report(dir.path(), build_out.path(), &ignore, Some(&filter)).unwrap();
+    assert_eq!(build_res.skipped_links, expected);
+
+    // `pack_package` (`hpm pack`, including `--solid`) surfaces the warning once.
+    let pack_out = TempDir::new().unwrap();
+    let outcome = pack_package(PackRequest {
+        dir: dir.path().to_path_buf(),
+        output_dir: pack_out.path().to_path_buf(),
+        key: None,
+        platform: None,
+        target: hpm_package::NativePackageTarget::Generic,
+        verify_assets: false,
+        solid: true,
+    })
+    .unwrap();
+    let linked_warnings: Vec<String> = outcome
+        .warnings
+        .iter()
+        .map(ToString::to_string)
+        .filter(|w| w.contains("linked folder"))
+        .collect();
+    assert_eq!(linked_warnings.len(), 1, "{:?}", outcome.warnings);
+    assert!(
+        linked_warnings[0].contains("bin/22.0"),
+        "{:?}",
+        linked_warnings
+    );
+    assert!(
+        !outcome.warnings.iter().any(|w| {
+            let s = w.to_string();
+            s.contains("build/cache") || s.contains("ignored_link") || s.contains("excluded_link")
+        }),
+        "ignored/excluded links must not warn: {:?}",
+        outcome.warnings
+    );
+}
+
+/// A broken link (dangling symlink on Unix, junction to a deleted target on
+/// Windows) is reported in `skipped_links` without failing staging.
+#[test]
+fn broken_link_is_reported_in_skipped_links() {
+    let dir = TempDir::new().unwrap();
+    create_test_package(dir.path());
+    fs::create_dir_all(dir.path().join("lib")).unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("nowhere", dir.path().join("lib/dead")).unwrap();
+    #[cfg(windows)]
+    {
+        let target = TempDir::new().unwrap();
+        let target_path = target.path().to_path_buf();
+        link_dir(&target_path, &dir.path().join("lib/dead"));
+        drop(target);
+    }
+
+    // A broken link under a `name/` rule stays quiet.
+    fs::write(dir.path().join(".hpmignore"), "gone/\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("nowhere", dir.path().join("lib/gone")).unwrap();
+    #[cfg(windows)]
+    {
+        let target = TempDir::new().unwrap();
+        link_dir(target.path(), &dir.path().join("lib/gone"));
+    }
+
+    let ignore = build_ignore_rules(dir.path()).unwrap();
+    let staged = collect_stage_entries(dir.path(), &ignore, None, None).unwrap();
+    assert_eq!(staged.skipped_links.len(), 1, "{:?}", staged.skipped_links);
+    assert_eq!(staged.skipped_links[0].path, "lib/dead");
+    assert!(matches!(
+        staged.skipped_links[0].kind,
+        SkippedLinkKind::Broken { .. }
+    ));
 }
