@@ -1365,6 +1365,16 @@ fn broken_link_is_reported_in_skipped_links() {
         drop(target);
     }
 
+    // A broken link under a `name/` rule stays quiet.
+    fs::write(dir.path().join(".hpmignore"), "gone/\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("nowhere", dir.path().join("lib/gone")).unwrap();
+    #[cfg(windows)]
+    {
+        let target = TempDir::new().unwrap();
+        link_dir(target.path(), &dir.path().join("lib/gone"));
+    }
+
     let ignore = build_ignore_rules(dir.path()).unwrap();
     let staged = collect_stage_entries(dir.path(), &ignore, None, None).unwrap();
     assert_eq!(staged.skipped_links.len(), 1, "{:?}", staged.skipped_links);

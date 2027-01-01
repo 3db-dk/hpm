@@ -371,8 +371,13 @@ pub(crate) fn collect_stage_entries(
                 // Broken link: nothing to read, and `File::open` would other-
                 // wise fail the whole pack later with a less obvious message.
                 Err(e) => {
+                    // The target is gone, so it may have been a folder: a
+                    // `name/` rule keeps it quiet too.
+                    let ignored_as_dir = ignore
+                        .matched_path_or_any_parents(relative, true)
+                        .is_ignore();
                     let excluded = stage_filter.is_some_and(|f| f.is_excluded(&rel_str));
-                    if !excluded {
+                    if !ignored_as_dir && !excluded {
                         let skipped = SkippedLink {
                             path: rel_str,
                             kind: SkippedLinkKind::Broken {

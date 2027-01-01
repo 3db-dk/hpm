@@ -707,6 +707,11 @@ pub(crate) async fn install_one_dep(
             let source_path = std::path::Path::new(path);
             let (package, skipped_links) =
                 storage.install_dev_reporting(source_path, *link).await?;
+            // Logged here so embedders that don't read `skipped_links` still
+            // get the warning; `hpm` itself prints it through this line too.
+            for link in &skipped_links {
+                tracing::warn!("{name}: {link}");
+            }
             Ok(InstallOutcome {
                 package,
                 checksum: None,

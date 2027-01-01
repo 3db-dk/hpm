@@ -134,12 +134,6 @@ pub async fn install_dependencies_with(
         .await
         .context("Failed to sync project dependencies")?;
 
-    for (name, outcome) in &outcomes {
-        for link in &outcome.skipped_links {
-            console.warn(format!("{name}: {link}"));
-        }
-    }
-
     if frozen_lockfile {
         // The lock must already record what the sync resolved. Checked
         // without building a new lock, which may need the registry.

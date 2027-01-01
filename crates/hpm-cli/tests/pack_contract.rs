@@ -414,4 +414,13 @@ fn linked_folder_warns_on_stderr_in_pack_check_build_and_install() {
         "hpm install should warn naming bin/22.0: {}",
         stderr(&install_out)
     );
+    // Once: the core log line is the only thing printing it.
+    assert_eq!(
+        stderr(&install_out)
+            .matches("Skipping linked folder bin/22.0")
+            .count(),
+        1,
+        "{}",
+        stderr(&install_out)
+    );
 }
