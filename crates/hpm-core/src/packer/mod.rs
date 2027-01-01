@@ -29,11 +29,11 @@ pub use signing::{
     SigningKey, compute_archive_checksum, compute_bytes_checksum, load_signing_key,
     load_signing_key_from_pem, sign_archive, sign_bytes,
 };
-pub(crate) use stage_filter::collect_stage_entries;
 pub use stage_filter::{
     SkippedLink, SkippedLinkKind, StageFilter, StageResult, build_ignore_rules, stage_to_dir,
     stage_to_dir_report,
 };
+pub(crate) use stage_filter::{collect_stage_entries, log_skipped_links};
 
 /// Errors from packing operations.
 #[derive(Debug, thiserror::Error)]

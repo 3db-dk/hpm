@@ -501,10 +501,11 @@ impl StorageManager {
         &self,
         source_path: &std::path::Path,
     ) -> Result<InstalledPackage, StorageError> {
-        Ok(self
+        let (package, skipped_links) = self
             .install_inner(source_path, InstallStyle::DevCopy)
-            .await?
-            .0)
+            .await?;
+        crate::packer::log_skipped_links(&skipped_links);
+        Ok(package)
     }
 
     /// Install a path-dependency into the dev subtree as a symlink (Unix) or
@@ -528,10 +529,11 @@ impl StorageManager {
         &self,
         source_path: &std::path::Path,
     ) -> Result<InstalledPackage, StorageError> {
-        Ok(self
+        let (package, skipped_links) = self
             .install_inner(source_path, InstallStyle::DevLink)
-            .await?
-            .0)
+            .await?;
+        crate::packer::log_skipped_links(&skipped_links);
+        Ok(package)
     }
 
     /// Install a path dependency (as a link or a copy, downgrading native

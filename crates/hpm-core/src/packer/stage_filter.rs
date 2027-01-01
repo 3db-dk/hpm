@@ -352,7 +352,7 @@ pub(crate) fn collect_stage_entries(
                             path: rel_str,
                             kind: SkippedLinkKind::Directory,
                         };
-                        tracing::warn!("{skipped}");
+                        tracing::debug!("{skipped}");
                         skipped_links.push(skipped);
                     }
                     false
@@ -379,7 +379,7 @@ pub(crate) fn collect_stage_entries(
                                 reason: e.to_string(),
                             },
                         };
-                        tracing::warn!("{skipped}");
+                        tracing::debug!("{skipped}");
                         skipped_links.push(skipped);
                     }
                     false
@@ -445,6 +445,13 @@ pub(super) fn refuse_private_keys(entries: &[(PathBuf, String)]) -> Result<(), P
     Ok(())
 }
 
+/// For entry points whose return value has no room for the skipped links.
+pub(crate) fn log_skipped_links(links: &[SkippedLink]) {
+    for link in links {
+        tracing::warn!("{link}");
+    }
+}
+
 /// Materialise the install image into `output_dir` — the same file set and
 /// placement [`create_archive`] would put in a zip, as a directory tree.
 /// Returns the number of files copied. See [`stage_to_dir_report`] to also
@@ -457,7 +464,9 @@ pub fn stage_to_dir(
     ignore: &Gitignore,
     stage_filter: Option<&StageFilter>,
 ) -> Result<usize, PackError> {
-    Ok(stage_to_dir_report(package_dir, output_dir, ignore, stage_filter)?.files_copied)
+    let staged = stage_to_dir_report(package_dir, output_dir, ignore, stage_filter)?;
+    log_skipped_links(&staged.skipped_links);
+    Ok(staged.files_copied)
 }
 
 /// [`stage_to_dir`], also returning any non-ignored symlinks or Windows

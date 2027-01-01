@@ -38,8 +38,9 @@ fn hconfig_path(hfs: &Path) -> PathBuf {
 /// personal `ocio.json` shadowing `$HFS/packages/ocio.json`) cannot inject
 /// unrelated warnings or variable overrides into conformance assertions.
 fn hconfig_command(hfs: &Path, packages_dir: &Path, temp_root: &Path) -> std::process::Command {
-    let user_pref_dir = temp_root.join("houdini_user_pref");
-    std::fs::create_dir_all(&user_pref_dir).expect("failed to create temp HOUDINI_USER_PREF_DIR");
+    // Houdini ignores a value without `__HVER__` (it expands to e.g.
+    // `houdini22.0`) and falls back to the real user's folder.
+    let user_pref_dir = temp_root.join("houdini__HVER__");
     let mut cmd = std::process::Command::new(hconfig_path(hfs));
     cmd.env("HFS", hfs)
         .env("HOUDINI_PACKAGE_DIR", packages_dir)
