@@ -190,7 +190,7 @@ pub fn create_archive_as(
     let archive_path = output_dir.join(&archive_name);
 
     // Collect (source path, archive path) pairs, sorted for determinism.
-    let staged = collect_stage_entries(package_dir, ignore, stage_filter, None)?;
+    let staged = collect_stage_entries(package_dir, ignore, stage_filter, None)?.entries;
     super::stage_filter::refuse_private_keys(&staged)?;
     let entries = plan_entries(&staged, layout);
 

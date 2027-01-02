@@ -633,6 +633,7 @@ pub(crate) async fn install_one_dep(
                     package: pkg.clone(),
                     checksum: None,
                     source: None,
+                    skipped_links: Vec::new(),
                 });
             }
             let rs = registry_set.expect("registry set built when registry deps present");
@@ -666,6 +667,7 @@ pub(crate) async fn install_one_dep(
                 package,
                 checksum: Some(checksum),
                 source: Some(LockedSource::url(url, version.clone())),
+                skipped_links: Vec::new(),
             })
         }
         DependencySpec::Url { url, version, .. } => {
@@ -680,6 +682,7 @@ pub(crate) async fn install_one_dep(
                     package: pkg.clone(),
                     checksum: None,
                     source: Some(LockedSource::url(url.clone(), version.clone())),
+                    skipped_links: Vec::new(),
                 });
             }
             let source = PackageSource::url(url, version)?;
@@ -690,6 +693,7 @@ pub(crate) async fn install_one_dep(
                 package,
                 checksum: Some(checksum),
                 source: Some(LockedSource::url(url.clone(), version.clone())),
+                skipped_links: Vec::new(),
             })
         }
         DependencySpec::Path { path, link, .. } => {
@@ -701,15 +705,18 @@ pub(crate) async fn install_one_dep(
             // reused untouched, while a rebuild lands in a fresh directory —
             // never removing a copy a running Houdini may have mapped.
             let source_path = std::path::Path::new(path);
-            let package = if *link {
-                storage.install_as_dev_link(source_path).await?
-            } else {
-                storage.install_as_dev_copy(source_path).await?
-            };
+            let (package, skipped_links) =
+                storage.install_dev_reporting(source_path, *link).await?;
+            // Logged here so embedders that don't read `skipped_links` still
+            // get the warning; `hpm` itself prints it through this line too.
+            for link in &skipped_links {
+                tracing::warn!("{name}: {link}");
+            }
             Ok(InstallOutcome {
                 package,
                 checksum: None,
                 source: Some(LockedSource::path(source_path)),
+                skipped_links,
             })
         }
     }

@@ -34,4 +34,9 @@ pub struct InstallOutcome {
     /// Lockfile source — `Some` when we know the URL (fresh fetch or `Url`
     /// spec) or for path deps, `None` for `Registry` short-circuits.
     pub source: Option<LockedSource>,
+    /// Non-ignored symlinks or Windows junctions inside a path dependency's
+    /// workspace that a dev copy skipped (for example a linked `bin/` folder
+    /// whose contents are therefore missing from the copy). Always empty for
+    /// registry/URL installs and link-mode dev installs.
+    pub skipped_links: Vec<crate::packer::SkippedLink>,
 }

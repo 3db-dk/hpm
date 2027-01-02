@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/`-separated and free of `..` components (checked at manifest validation),
   and `hpm pack` checks it against the produced archive like `source`: a
   warning by default, a hard error (archive removed) under `--verify-assets`.
+- `hpm pack`, `hpm build`, `hpm check` and dev copies of path dependencies now
+  warn about each linked folder (symlink or Windows junction) and broken link
+  they leave out. Linked folders are still not followed; add one to the ignore
+  rules or `[stage].exclude` to silence its warning.
+- For applications that embed hpm: `InstallOutcome::skipped_links` lists them
+  for each synced dev copy, and `packer::stage_to_dir_report` returns them for
+  a staged directory.
 
 ## [0.50.1] - 2026-12-30
 

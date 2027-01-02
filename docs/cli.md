@@ -363,11 +363,13 @@ Pack runs `hpm check` first, then:
    **Symlinks are resolved, not stored.** A symlink to a file is packed as an
    ordinary entry holding the target's bytes, so a source tree using the usual
    `libfoo.so -> libfoo.so.1.2.3` layout ships both names and installs
-   correctly everywhere, including on Windows. A symlink to a *directory* is
-   skipped with a warning — the pack walk does not descend through links, so
-   its contents would go missing silently — and a broken link is skipped
-   rather than failing the pack. The result is that hpm archives never contain
-   a link entry, which is what lets extraction refuse them outright.
+   correctly everywhere, including on Windows. A non-ignored symlink or
+   Windows junction to a *directory* is skipped with a warning (in `hpm pack`,
+   `hpm build`, `hpm check`, and dev-copy `hpm install`) — the staging walk
+   does not descend through links, so its contents would otherwise go missing
+   silently — and a broken link is skipped with a warning rather than failing
+   the pack. The result is that hpm archives never contain a link entry,
+   which is what lets extraction refuse them outright.
 4. If a signing key is supplied, produces an Ed25519 signature over the archive bytes and emits a `keyId`.
 5. Builds a searchable **asset index** from the manifest's [`[[operators]]`](manifest.md#operators) declarations and includes it in `--json` output (and warns if a declared `source` or `thumbnail` file is missing from the archive).
 
