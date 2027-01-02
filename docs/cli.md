@@ -371,7 +371,7 @@ Pack runs `hpm check` first, then:
    the pack. The result is that hpm archives never contain a link entry,
    which is what lets extraction refuse them outright.
 4. If a signing key is supplied, produces an Ed25519 signature over the archive bytes and emits a `keyId`.
-5. Builds a searchable **asset index** from the manifest's [`[[operators]]`](manifest.md#operators) declarations and includes it in `--json` output (and warns if a declared `source` file is missing from the archive).
+5. Builds a searchable **asset index** from the manifest's [`[[operators]]`](manifest.md#operators) declarations and includes it in `--json` output (and warns if a declared `source` or `thumbnail` file is missing from the archive).
 
 
 **Options**
@@ -383,7 +383,7 @@ Pack runs `hpm check` first, then:
 | `--output <dir>` | Output directory. Defaults to the current directory. |
 | `--json` | Emit the result as JSON (useful in CI). |
 | `--platform <id>` | Override host-platform detection. Valid: `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`, `windows-x86_64`, `windows-aarch64`, `universal`. Only legal when `[compat].platforms` is declared. |
-| `--verify-assets` | Fail the pack (and delete the archive) if any `[[operators]]` `source` is missing from the produced archive, instead of just warning. |
+| `--verify-assets` | Fail the pack (and delete the archive) if any `[[operators]]` `source` or `thumbnail` is missing from the produced archive, instead of just warning. |
 | `--sidefx` | Shape the bundled `{slug}.json` for SideFX's hpackage repository, so the archive can be uploaded exactly as packed. Fails the pack if the manifest declares something hpackage cannot represent, if the descriptor that actually ships breaks its rules, or if `README.md` is missing. |
 
 **Packing for SideFX's hpackage repository**
@@ -485,7 +485,8 @@ HDA-vs-DSO is carried by `kind` (`hda_operator` / `dso_operator`).
       "op_version": "2.0",
       "tab_submenu": "Studio/Dynamics",
       "icon": "SOP_rbd",
-      "source_file": "otls/rbd.hda"
+      "source_file": "otls/rbd.hda",
+      "thumbnail": "thumbnails/studio--rbd_configure--2.0.svg"
     },
     {
       "kind": "dso_operator",

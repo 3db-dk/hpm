@@ -24,8 +24,8 @@ pub struct PackRequest {
     pub platform: Option<Platform>,
     /// The shape of the bundled `{slug}.json`.
     pub target: NativePackageTarget,
-    /// Fail, and remove the archive, when a declared operator source is not
-    /// in it, instead of warning.
+    /// Fail, and remove the archive, when a declared operator `source` or
+    /// `thumbnail` is not in it, instead of warning.
     pub verify_assets: bool,
     /// Also write a solid `.tar.zst` next to the zip (experimental). The zip
     /// stays the primary archive every hpm can install; the solid one is
@@ -62,6 +62,8 @@ pub enum PackWarning {
     },
     /// A declared `[[operators]]` source that is not in the archive.
     MissingOperatorSource(String),
+    /// A declared `[[operators]]` thumbnail that is not in the archive.
+    MissingOperatorThumbnail(String),
 }
 
 impl fmt::Display for PackWarning {
@@ -88,6 +90,10 @@ impl fmt::Display for PackWarning {
             Self::MissingOperatorSource(source) => write!(
                 f,
                 "Declared operator source not found in archive: {source} (pass --verify-assets to fail the pack)"
+            ),
+            Self::MissingOperatorThumbnail(thumbnail) => write!(
+                f,
+                "Declared operator thumbnail not found in archive: {thumbnail} (pass --verify-assets to fail the pack)"
             ),
         }
     }
@@ -143,7 +149,8 @@ fn find_exact_entry(dir: &Path, name: &str) -> Result<NameMatch, PackError> {
 /// otherwise, checked against hpackage's rules under that target; the
 /// archive, in Houdini's hpackage layout (`{slug}.json` at the root, content
 /// under `{slug}/`); and the operator index. The archive is removed when
-/// indexing fails, or when `verify_assets` finds a declared source missing.
+/// indexing fails, or when `verify_assets` finds a declared source or
+/// thumbnail missing.
 pub fn pack_package(request: PackRequest) -> Result<PackOutcome, PackError> {
     let PackRequest {
         dir,
@@ -236,6 +243,24 @@ pub fn pack_package(request: PackRequest) -> Result<PackOutcome, PackError> {
                 .iter()
                 .cloned()
                 .map(PackWarning::MissingOperatorSource),
+        );
+    }
+
+    // Same guard for declared thumbnails: the index must not point a
+    // registry at an image the package doesn't ship.
+    if !asset_index.missing_thumbnails.is_empty() {
+        if verify_assets {
+            remove_archive(&result.archive_path);
+            return Err(PackError::MissingOperatorThumbnails {
+                thumbnails: asset_index.missing_thumbnails,
+            });
+        }
+        warnings.extend(
+            asset_index
+                .missing_thumbnails
+                .iter()
+                .cloned()
+                .map(PackWarning::MissingOperatorThumbnail),
         );
     }
 

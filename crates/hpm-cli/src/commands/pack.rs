@@ -19,8 +19,8 @@ pub struct PackOptions {
     pub json: bool,
     /// Target platform; defaults to host when `[compat].platforms` is declared.
     pub platform: Option<Platform>,
-    /// Treat a declared `[[operators]]` `source` missing from the archive as
-    /// fatal rather than a warning.
+    /// Treat a declared `[[operators]]` `source` or `thumbnail` missing from
+    /// the archive as fatal rather than a warning.
     pub verify_assets: bool,
     /// Shape the bundled `{slug}.json` for SideFX's hpackage repository, so
     /// the archive can be uploaded as packed rather than rewritten and

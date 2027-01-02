@@ -30,7 +30,9 @@ pub use compat::{CompatConfig, DeclaredPlatforms, TargetPlatformError};
 pub use env::{EnvMethod, ManifestEnvEntry};
 pub use error::ManifestLoadError;
 pub use info::PackageInfo;
-pub use operators::{OperatorDecl, OperatorKind, OperatorSource, SourceResolution};
+pub use operators::{
+    OperatorDecl, OperatorKind, OperatorSource, SourceResolution, validate_thumbnail_path,
+};
 pub use registry::{RegistryConfig, RegistryType, validate_git_remote, validate_registry_url};
 pub use scripts::{
     PackageScripts, ScriptCommand, ScriptCondition, ScriptEntry, ScriptEnv, ScriptVariant,
@@ -271,7 +273,8 @@ impl PackageManifest {
         // `type_name` and `category` — those are the fields the index keys on,
         // and an empty value would publish a useless entry. A per-platform
         // `source` table must key on platforms declared in [compat].platforms,
-        // mirroring the [stage.platform.*] check.
+        // mirroring the [stage.platform.*] check. A `thumbnail` must be a
+        // package-relative, `/`-separated path without `..` components.
         for (i, op) in self.operators.iter().enumerate() {
             if op.type_name.trim().is_empty() {
                 report.errors.push(format!(
@@ -294,6 +297,13 @@ impl PackageManifest {
                         ));
                     }
                 }
+            }
+            if let Some(thumbnail) = &op.thumbnail
+                && let Err(e) = operators::validate_thumbnail_path(thumbnail)
+            {
+                report
+                    .errors
+                    .push(format!("[[operators]][{}].thumbnail: {}", i, e));
             }
         }
     }

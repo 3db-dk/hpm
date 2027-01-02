@@ -411,16 +411,20 @@ fn operator_strategy(declared: Vec<Platform>) -> impl Strategy<Value = OperatorD
             "otls/[a-z]{1,8}\\.hda".prop_map(|s| Some(OperatorSource::Single(s))),
             per_platform,
         ],
+        prop::option::of("thumbnails/[a-z0-9_-]{1,12}\\.svg"),
     )
         .prop_map(
-            |(kind, type_name, category, label, tab_submenu, icon, source)| OperatorDecl {
-                kind,
-                type_name,
-                category: category.to_string(),
-                label,
-                tab_submenu,
-                icon,
-                source,
+            |(kind, type_name, category, label, tab_submenu, icon, source, thumbnail)| {
+                OperatorDecl {
+                    kind,
+                    type_name,
+                    category: category.to_string(),
+                    label,
+                    tab_submenu,
+                    icon,
+                    source,
+                    thumbnail,
+                }
             },
         )
 }
